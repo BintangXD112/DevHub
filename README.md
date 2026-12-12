@@ -34,7 +34,7 @@ Pages use client components where the data is interactive. The API client is the
 
 ## Rust API contract expected by the frontend
 
-All endpoints are under `/v1`. JSON responses use snake_case fields matching `src/lib/api/types.ts`. Collections use `{ "items": [], "next_cursor": null, "total": 0 }`; request parameters may include `limit`, `cursor`, `q`, `sort`, `type`, `language`, `activity`, `deployment_state`, `favorite`, and `pinned`. Errors should return a JSON object with `code` and `message` and a suitable HTTP status.
+All endpoints are under `/v1`. JSON responses use snake_case fields matching `src/lib/api/types.ts`. Collections use `{ "items": [], "next_cursor": null, "total": 0 }`; request parameters may include `limit`, `cursor`, `q`, `sort`, `type`, `language`, `activity`, `deployment_state`, `favorite`, `pinned`, and `project_id`. Errors should return a JSON object with `code` and `message` and a suitable HTTP status.
 
 Expected endpoints:
 
