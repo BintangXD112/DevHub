@@ -1,0 +1,355 @@
+openapi: 3.1.0
+info:
+  title: DevHub API
+  version: 1.0.0
+  description: PostgreSQL-backed personal developer command center API.
+servers:
+  - url: https://{host}
+    variables:
+      host:
+        default: devhub.example.com
+security:
+  - bearerAuth: []
+  - sessionCookie: []
+paths:
+  /api/health:
+    get:
+      security: []
+      summary: Health check
+      responses:
+        '200': { description: Healthy }
+  /api/v1/me:
+    get:
+      summary: Current user
+      responses:
+        '200': { description: Current signed-in user }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/projects:
+    get:
+      summary: List projects
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+        - { name: sort, in: query, schema: { type: string, enum: [name, created_at, updated_at] } }
+        - { name: order, in: query, schema: { type: string, enum: [asc, desc] } }
+        - { name: archived, in: query, schema: { type: boolean } }
+      responses:
+        '200': { description: Paginated projects }
+    post:
+      summary: Create project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '201': { description: Project created }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /api/v1/projects/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Id' }
+    get:
+      summary: Project detail, mappings, and activity score
+      responses:
+        '200': { description: Project detail }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      summary: Update project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '200': { description: Project updated }
+    delete:
+      summary: Delete project
+      responses:
+        '204': { description: Deleted }
+  /api/v1/projects/{id}/activity:
+    get:
+      summary: Project activity
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Chronological activity page }
+  /api/v1/projects/{id}/commits:
+    get:
+      summary: Project commits
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Commit page }
+  /api/v1/projects/{id}/deployments:
+    get:
+      summary: Project deployments
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Deployment page }
+  /api/v1/projects/{id}/notes:
+    get:
+      summary: List project notes
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Note page }
+    post:
+      summary: Create project note
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteInput' }
+      responses:
+        '201': { description: Note created }
+  /api/v1/notes/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      summary: Update note
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteInput' }
+      responses:
+        '200': { description: Note updated }
+    delete:
+      summary: Delete note
+      responses:
+        '204': { description: Deleted }
+  /api/v1/projects/{id}/vercel:
+    put:
+      summary: Map a Vercel project to a DevHub project
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vercel_project_id]
+              properties:
+                vercel_project_id: { type: string }
+      responses:
+        '200': { description: Mapping saved }
+  /api/v1/activity:
+    get:
+      summary: Global activity
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Activity page }
+  /api/v1/dashboard/stats:
+    get:
+      summary: Dashboard counts
+      responses:
+        '200': { description: Dashboard stats }
+  /api/v1/snippets:
+    get:
+      summary: Search and filter snippets
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: project_id, in: query, schema: { type: string, format: uuid } }
+        - { name: favorite, in: query, schema: { type: boolean } }
+        - { name: pinned, in: query, schema: { type: boolean } }
+      responses:
+        '200': { description: Snippet page }
+    post:
+      summary: Create snippet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnippetInput' }
+      responses:
+        '201': { description: Snippet and initial version created }
+  /api/v1/snippets/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      summary: Read snippet and tags
+      responses:
+        '200': { description: Snippet detail }
+    put:
+      summary: Update snippet and create version
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnippetInput' }
+      responses:
+        '200': { description: Snippet updated }
+    delete:
+      summary: Delete snippet and its versions
+      responses:
+        '204': { description: Deleted }
+  /api/v1/snippets/{id}/versions:
+    get:
+      summary: Snippet version history
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Version page }
+  /api/v1/snippets/{id}/copy:
+    post:
+      summary: Increment snippet copy count
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Updated copy count }
+  /api/v1/tags:
+    get:
+      summary: List snippet tags
+      responses:
+        '200': { description: User tags }
+  /api/v1/deployments:
+    get:
+      summary: List deployments
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+        - { name: project_id, in: query, schema: { type: string, format: uuid } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Deployment page }
+  /api/v1/search:
+    get:
+      summary: Command palette search
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
+      responses:
+        '200': { description: Normalized project, snippet, and note results }
+  /api/v1/integrations:
+    get:
+      summary: Integration status (never includes secrets)
+      responses:
+        '200': { description: Configured state and last synchronization }
+  /api/v1/integrations/{provider}:
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema: { type: string, enum: [github, vercel] }
+    put:
+      summary: Store an encrypted provider token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [access_token]
+              properties:
+                access_token: { type: string, minLength: 10, maxLength: 500, writeOnly: true }
+                team_id: { type: string, maxLength: 100 }
+      responses:
+        '200': { description: Integration configured }
+    delete:
+      summary: Disconnect provider
+      responses:
+        '200': { description: Credential removed }
+  /api/v1/sync/github:
+    post:
+      summary: Manually synchronize GitHub
+      responses:
+        '200': { description: Sync counts }
+        '503': { description: Integration not configured }
+  /api/v1/sync/vercel:
+    post:
+      summary: Manually synchronize Vercel
+      responses:
+        '200': { description: Sync counts }
+        '503': { description: Integration not configured }
+  /api/v1/sync:
+    get:
+      security: [{ cronSecret: [] }]
+      summary: Scheduled sync entrypoint
+      responses:
+        '200': { description: User sync jobs }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      security: [{ cronSecret: [] }]
+      summary: Manual cron sync entrypoint
+      responses:
+        '200': { description: User sync jobs }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-devhub_session
+    cronSecret:
+      type: http
+      scheme: bearer
+      description: CRON_SECRET; cron-only route.
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+  responses:
+    Unauthorized:
+      description: Missing or invalid authentication
+    BadRequest:
+      description: Invalid request
+    NotFound:
+      description: Resource not found or not owned by the current user
+  schemas:
+    ProjectInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: string, maxLength: 2000, nullable: true }
+        color: { type: string, maxLength: 32, nullable: true }
+        archived: { type: boolean }
+    NoteInput:
+      type: object
+      required: [title, content, note_type]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        content: { type: string, minLength: 1, maxLength: 100000 }
+        note_type: { type: string, enum: [decision, todo, discovery, note] }
+    SnippetInput:
+      type: object
+      required: [title, content]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, maxLength: 2000, nullable: true }
+        content: { type: string, maxLength: 1000000 }
+        language: { type: string, maxLength: 80, nullable: true }
+        project_id: { type: string, format: uuid, nullable: true }
+        favorite: { type: boolean }
+        pinned: { type: boolean }
+        tags:
+          type: array
+          maxItems: 20
+          items: { type: string, minLength: 1, maxLength: 40 }
