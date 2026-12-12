@@ -19,9 +19,9 @@ The app does not seed or silently substitute mock data. Without a configured API
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `NEXT_PUBLIC_DEVHUB_API_URL` | For data and OAuth | Rust API origin, e.g. `https://api.example.com`; do not include a trailing slash. |
+| `NEXT_PUBLIC_DEVHUB_API_URL` | For API data | Rust API origin, e.g. `https://api.example.com`; do not include a trailing slash. |
 
-The API must allow credentialed requests from the frontend origin and set secure, HTTP-only session cookies. The API URL is public configuration only; never place provider credentials or tokens in any `NEXT_PUBLIC_*` variable.
+`NEXT_PUBLIC_DEVHUB_GITHUB_AUTH_URL` and `NEXT_PUBLIC_DEVHUB_VERCEL_AUTH_URL` are optional trusted OAuth issuer start URLs. The API must allow credentialed requests from the frontend origin and set secure, HTTP-only session cookies. The API URL is public configuration only; never place provider credentials or tokens in any `NEXT_PUBLIC_*` variable.
 
 ## Frontend architecture
 
@@ -34,16 +34,16 @@ Pages use client components where the data is interactive. The API client is the
 
 ## Rust API contract expected by the frontend
 
-All endpoints are under `/v1`. JSON responses use snake_case fields matching `src/lib/api/types.ts`. Collections use `{ "items": [], "next_cursor": null, "total": 0 }`; request parameters may include `limit`, `cursor`, `q`, `sort`, `type`, `language`, `activity`, `deployment_state`, `favorite`, `pinned`, and `project_id`. Errors should return a JSON object with `code` and `message` and a suitable HTTP status.
+The backend serves canonical `/api/v1` endpoints and `/v1` aliases. Responses wrap payloads in `data`; paginated endpoints return arrays in `data` and paging details in `meta` with `limit`, `offset`, and sometimes `total`. Errors use `{ "error": { "code": "...", "message": "..." } }`. The client adapts those envelopes and snake_case models to the frontend types.
 
 Expected endpoints:
 
-- `GET /me`, `GET /dashboard`
+- `GET /me`, `GET /dashboard/stats`
 - `GET /projects`, `GET /projects/{id}`, `GET /projects/{id}/activity`, `/commits`, `/deployments`, `/notes`; `POST /projects/{id}/notes`
 - `GET /activity`
-- `GET|POST /snippets`, `GET|PATCH|DELETE /snippets/{id}`, `GET /snippets/{id}/versions`
+- `GET|POST /snippets`, `GET|PUT|DELETE /snippets/{id}`, `GET /snippets/{id}/versions`
 - `GET /integrations`, `GET /search?q=...`
-- `GET /auth`, `GET /auth/github`, `GET /auth/vercel` (OAuth start URLs; callbacks and token handling remain server-side)
+- OAuth sign-in is delegated to the configured trusted issuer URLs; the Rust API validates its session cookie or bearer JWT and does not issue OAuth credentials.
 
 The UI expects the API to expose the session user through `/me`, and integration connection and synchronization states through `/integrations`. Project issue counts can be returned on the project model; a detailed issues list is not yet assumed. Snippet version history is displayed as read-only snapshots; the API contract does not currently define restoring a prior version.
 

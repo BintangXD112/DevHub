@@ -5,10 +5,10 @@ export type DeploymentState = "ready" | "building" | "error" | "canceled" | "que
 export interface User { id: string; name: string; email: string; avatar_url?: string | null; }
 export interface Project {
   id: string; name: string; full_name: string; description?: string | null; language?: string | null;
-  visibility: "public" | "private"; html_url?: string | null; default_branch?: string | null;
+  visibility?: "public" | "private"; html_url?: string | null; default_branch?: string | null;
   last_activity_at?: string | null; activity_score?: number | null; activity_class?: ActivityClass | null;
   open_issues_count?: number | null; open_pull_requests_count?: number | null;
-  github_connected: boolean; vercel_connected: boolean; production_state?: DeploymentState | null;
+  github_connected?: boolean; vercel_connected?: boolean; production_state?: DeploymentState | null;
 }
 export interface Activity {
   id: string; kind: ActivityKind; title: string; summary?: string | null; occurred_at: string;
@@ -23,12 +23,12 @@ export interface Deployment {
 export interface Tag { id: string; name: string; color?: string | null; }
 export interface SnippetVersion { id: string; version: number; code: string; created_at: string; }
 export interface Snippet {
-  id: string; title: string; description?: string | null; code: string; language: string;
+  id: string; project_id?: string | null; title: string; description?: string | null; code: string; language: string;
   favorite: boolean; pinned: boolean; updated_at: string; project?: Pick<Project, "id" | "name"> | null;
   tags: Tag[];
 }
 export interface ProjectNote { id: string; title: string; body: string; created_at: string; updated_at: string; project: Pick<Project, "id" | "name">; }
-export interface DashboardSummary { total_projects: number; active_projects: number; deployments_today: number; snippet_count: number; }
+export interface DashboardSummary { projects: number; snippets: number; failed_deployments: number; activity_last_7_days: number; }
 export interface IntegrationStatus { provider: "github" | "vercel"; connected: boolean; account_name?: string | null; last_synced_at?: string | null; sync_state: "idle" | "syncing" | "error"; sync_error?: string | null; }
 export type SearchResult =
   | { type: "project"; id: string; title: string; subtitle?: string; project_id?: string }
