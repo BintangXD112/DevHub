@@ -12,7 +12,7 @@ The project activity engine applies a 14-day half-life to weighted commits, pull
 
 1. Install stable Rust and PostgreSQL 15 or newer.
 2. Copy `.env.example` to `.env`, fill the required secrets and database URL, and keep `.env` out of Git.
-3. Create an empty PostgreSQL database and set `DATABASE_URL` to it. SQLx applies `migrations/` at startup.
+3. Set `DATABASE_URL` to a PostgreSQL database. SQLx applies `migrations/` at startup inside the dedicated `devhub` schema; existing objects in `public` are left untouched.
 4. Start the API with `cargo run --bin devhub-server`. It listens on `PORT` (default `8080`).
 5. Send a signed HS256 JWT in `Authorization: Bearer <token>` or in a secure, HTTP-only `__Host-devhub_session` cookie to protected routes. Its `sub` must be a UUID, `iss` must match `JWT_ISSUER`, and it must have a future `exp`. Optional `email` and `name` claims update the local user profile. JWTs must be issued by a trusted server-side auth component; never sign tokens in browser code.
 
@@ -34,7 +34,7 @@ The project activity engine applies a 14-day half-life to weighted commits, pull
 
 `migrations/0001_initial.sql` creates users, owned projects, provider mappings, commits, deployments, unified activities, snippets and versions, tags and relationships, notes, integration settings, and sync jobs. Constraints enforce ownership on project/repository/deployment relationships. User deletion cascades to owned records. Data from providers is normalized into columns; raw provider payloads are not persisted.
 
-Migrations run at process/function initialization through `sqlx::migrate!()`. For a manual migration check, run `sqlx migrate info --database-url "$DATABASE_URL"`. The backend uses SQLx parameter binding for all data values. Dynamic project sort clauses are selected from fixed allowlists.
+Migrations run at process/function initialization through `sqlx::migrate!()`. The connection pool creates the `devhub` schema if needed and sets `search_path` to `devhub, public`, so DevHub tables and SQLx migration bookkeeping stay isolated from unrelated application tables. For a manual migration check, run `sqlx migrate info --database-url "$DATABASE_URL"`. The backend uses SQLx parameter binding for all data values. Dynamic project sort clauses are selected from fixed allowlists.
 
 ## Integrations and synchronization
 

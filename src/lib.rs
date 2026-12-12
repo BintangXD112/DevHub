@@ -39,6 +39,17 @@ impl AppState {
         let pool = PgPoolOptions::new()
             .max_connections(8)
             .acquire_timeout(Duration::from_secs(10))
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("CREATE SCHEMA IF NOT EXISTS devhub")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SET search_path TO devhub, public")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect(&config.database_url)
             .await?;
         sqlx::migrate!().run(&pool).await?;
