@@ -1,6 +1,7 @@
 pub mod activity_score;
 pub mod config;
 mod error;
+mod oauth;
 
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use axum::{
@@ -41,10 +42,7 @@ impl AppState {
             .acquire_timeout(Duration::from_secs(10))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    sqlx::query("CREATE SCHEMA IF NOT EXISTS devhub")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query("SET search_path TO devhub, public")
+                    sqlx::query("SET search_path TO devhub")
                         .execute(&mut *conn)
                         .await?;
                     Ok(())
@@ -52,11 +50,20 @@ impl AppState {
             })
             .connect(&config.database_url)
             .await?;
+        let mut setup = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(732578996231)")
+            .execute(&mut *setup)
+            .await?;
+        sqlx::query("CREATE SCHEMA IF NOT EXISTS devhub")
+            .execute(&mut *setup)
+            .await?;
+        setup.commit().await?;
         sqlx::migrate!().run(&pool).await?;
         let http = reqwest::Client::builder()
             .user_agent("DevHub/0.1 (+https://github.com/BintangXD112/DevHub)")
             .timeout(Duration::from_secs(20))
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { pool, config, http })
     }
@@ -128,11 +135,16 @@ pub fn app(state: AppState) -> Router {
                 .patch(update_snippet)
                 .delete(delete_snippet),
         )
+        .route(
+            "/api/v1/snippets/{id}/flags",
+            axum::routing::patch(update_snippet_flags),
+        )
         .route("/api/v1/snippets/{id}/versions", get(snippet_versions))
         .route("/api/v1/snippets/{id}/copy", post(copy_snippet))
         .route("/api/v1/tags", get(list_tags))
         .route("/api/v1/search", get(search))
         .route("/api/v1/integrations", get(integrations))
+        .route("/api/v1/integrations/vercel/projects", get(vercel_projects))
         .route(
             "/api/v1/integrations/{provider}",
             put(save_integration).delete(delete_integration),
@@ -142,11 +154,15 @@ pub fn app(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/v1/auth/github", get(oauth::start))
+        .route("/api/v1/auth/github/callback", get(oauth::callback))
+        .route("/api/v1/auth/logout", post(oauth::logout))
         .merge(protected)
         .route("/api/v1/sync", get(cron_sync).post(cron_sync))
         .fallback(fallback_rewrite)
         .with_state(state.clone())
         .layer(RequestBodyLimitLayer::new(1_100_000))
+        .layer(middleware::map_response(normalize_error))
         .layer(cors)
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -160,7 +176,49 @@ pub fn app(state: AppState) -> Router {
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        ))
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<_>| {
+                tracing::info_span!("http", method = %request.method(), path = %request.uri().path())
+            },
+        ))
+}
+
+async fn normalize_error(response: Response) -> Response {
+    let status = response.status();
+    if status.is_success()
+        || status.is_redirection()
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+    {
+        return response;
+    }
+    let (code, message) = match status {
+        StatusCode::METHOD_NOT_ALLOWED => ("method_not_allowed", "This method is not allowed"),
+        StatusCode::PAYLOAD_TOO_LARGE => ("payload_too_large", "The request body is too large"),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+            "unsupported_media_type",
+            "Send an application/json request body",
+        ),
+        _ if status.is_client_error() => ("invalid_request", "The request contains invalid input"),
+        _ => ("internal_error", "An internal error occurred"),
+    };
+    let mut normalized = (
+        status,
+        Json(json!({"error":{"code":code,"message":message}})),
+    )
+        .into_response();
+    if let Some(allow) = response.headers().get(header::ALLOW) {
+        normalized
+            .headers_mut()
+            .insert(header::ALLOW, allow.clone());
+    }
+    normalized
 }
 
 async fn fallback_rewrite(
@@ -224,24 +282,6 @@ async fn authenticate(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    let cookie = request
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|all| {
-            all.split(';')
-                .filter_map(|pair| pair.trim().split_once('='))
-                .find_map(|(key, value)| {
-                    if key == "__Host-devhub_session" || key == "devhub_session" {
-                        Some(value)
-                    } else {
-                        None
-                    }
-                })
-        });
-    let Some(raw) = bearer.or(cookie) else {
-        return ApiError::Unauthorized.into_response();
-    };
     if bearer.is_none()
         && !matches!(
             *request.method(),
@@ -262,7 +302,18 @@ async fn authenticate(
             return ApiError::Unauthorized.into_response();
         }
     }
+    let Some(raw) = bearer else {
+        return match oauth::session_user(&state, request.headers()).await {
+            Ok(user) => {
+                request.extensions_mut().insert(user);
+                next.run(request).await
+            }
+            Err(error) => error.into_response(),
+        };
+    };
     let mut validation = Validation::new(Algorithm::HS256);
+    validation.required_spec_claims.insert("iss".into());
+    validation.leeway = 0;
     validation.set_issuer(&[state.config.jwt_issuer.as_str()]);
     let token = match decode::<Claims>(
         raw,
@@ -323,6 +374,7 @@ struct Page {
     sort: Option<String>,
     order: Option<String>,
     archived: Option<bool>,
+    kind: Option<String>,
 }
 fn pagination(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
     (
@@ -352,15 +404,39 @@ async fn list_projects(
         "DESC"
     };
     let sql = format!(
-        "SELECT id,name,description,color,archived,created_at,updated_at FROM projects WHERE user_id=$1 AND ($2::bool IS NULL OR archived=$2) ORDER BY {sort} {order} LIMIT $3 OFFSET $4"
+        "SELECT to_jsonb(p) - 'user_id'
+                || jsonb_build_object('github', to_jsonb(r), 'vercel_connected', vp.mapped,
+                                      'production_state', vp.state)
+         FROM projects p
+         LEFT JOIN LATERAL (
+           SELECT full_name, description, visibility, default_branch, primary_language,
+                  html_url, pushed_at, open_issues_count
+           FROM github_repositories WHERE project_id=p.id AND user_id=p.user_id
+           ORDER BY github_id LIMIT 1
+         ) r ON true
+         LEFT JOIN LATERAL (
+           SELECT true AS mapped, d.state FROM vercel_projects v
+           LEFT JOIN deployments d ON d.vercel_project_id=v.id AND d.user_id=p.user_id
+                                    AND d.target='production'
+           WHERE v.user_id=p.user_id AND v.project_id=p.id
+           ORDER BY d.created_at_provider DESC NULLS LAST, d.id DESC LIMIT 1
+         ) vp ON true
+         WHERE p.user_id=$1 AND ($2::bool IS NULL OR p.archived=$2)
+         ORDER BY p.{sort} {order}, p.id LIMIT $3 OFFSET $4"
     );
-    let rows = sqlx::query_as::<_, Project>(&sql)
+    let mut rows = sqlx::query_as::<_, (Value,)>(&sql)
         .bind(u.id)
         .bind(p.archived)
         .bind(l)
         .bind(o)
         .fetch_all(&s.pool)
         .await?;
+    for (row,) in &mut rows {
+        let id: Uuid = serde_json::from_value(row["id"].clone()).map_err(anyhow::Error::from)?;
+        row["activity"] = json!(project_score(&s, u.id, id).await?);
+        row["vercel_connected"] = json!(row["vercel_connected"].as_bool().unwrap_or(false));
+    }
+    let rows: Vec<_> = rows.into_iter().map(|(row,)| row).collect();
     let total = sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM projects WHERE user_id=$1 AND ($2::bool IS NULL OR archived=$2)",
     )
@@ -387,11 +463,20 @@ async fn get_project(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let p=sqlx::query_as::<_,Project>("SELECT id,name,description,color,archived,created_at,updated_at FROM projects WHERE id=$1 AND user_id=$2").bind(id).bind(u.id).fetch_optional(&s.pool).await?.ok_or(ApiError::NotFound)?;
-    let repo=sqlx::query_as::<_,Repository>("SELECT id,github_id,owner,name,full_name,description,visibility,default_branch,primary_language,topics,html_url,created_at_provider,updated_at_provider,pushed_at,open_issues_count,last_synced_at FROM github_repositories WHERE project_id=$1 AND user_id=$2").bind(id).bind(u.id).fetch_optional(&s.pool).await?;
-    let vp=sqlx::query_as::<_,VercelProject>("SELECT id,provider_project_id,name,framework,git_repo,production_domain,last_synced_at FROM vercel_projects WHERE project_id=$1 AND user_id=$2").bind(id).bind(u.id).fetch_optional(&s.pool).await?;
+    let repo=sqlx::query_as::<_,Repository>("SELECT id,github_id,owner,name,full_name,description,visibility,default_branch,primary_language,topics,html_url,created_at_provider,updated_at_provider,pushed_at,open_issues_count,last_synced_at FROM github_repositories WHERE project_id=$1 AND user_id=$2 ORDER BY id LIMIT 1").bind(id).bind(u.id).fetch_optional(&s.pool).await?;
+    let vp=sqlx::query_as::<_,VercelProject>("SELECT id,provider_project_id,name,framework,git_repo,production_domain,last_synced_at FROM vercel_projects WHERE project_id=$1 AND user_id=$2 ORDER BY id LIMIT 1").bind(id).bind(u.id).fetch_optional(&s.pool).await?;
+    let production_state: Option<String> = sqlx::query_scalar(
+        "SELECT d.state FROM deployments d JOIN vercel_projects v ON v.id=d.vercel_project_id
+         WHERE v.project_id=$1 AND d.user_id=$2 AND d.target='production'
+         ORDER BY d.created_at_provider DESC,d.id DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(u.id)
+    .fetch_optional(&s.pool)
+    .await?;
     let activity_score = project_score(&s, u.id, id).await?;
     Ok(Json(
-        json!({"data":{"project":p,"github":repo,"vercel":vp,"activity":activity_score}}),
+        json!({"data":{"project":p,"github":repo,"vercel":vp,"activity":activity_score,"production_state":production_state}}),
     ))
 }
 async fn project_score(
@@ -489,13 +574,28 @@ async fn map_vercel_project(
     Json(body): Json<MapVercel>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_project(&s, u.id, project_id).await?;
-    let changed = sqlx::query("UPDATE vercel_projects SET project_id=$3,updated_at=now() WHERE provider_project_id=$1 AND user_id=$2")
-    .bind(body.vercel_project_id).bind(u.id).bind(project_id)
-    .execute(&s.pool)
+    let mut tx = s.pool.begin().await?;
+    let mapped = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE vercel_projects SET project_id=$3,updated_at=now()
+         WHERE provider_project_id=$1 AND user_id=$2 RETURNING id",
+    )
+    .bind(body.vercel_project_id)
+    .bind(u.id)
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    sqlx::query(
+        "UPDATE activities a SET project_id=$3 FROM deployments d
+         WHERE d.vercel_project_id=$1 AND d.user_id=$2 AND a.user_id=$2
+           AND a.source='vercel' AND a.metadata->>'deploymentId'=d.provider_deployment_id",
+    )
+    .bind(mapped)
+    .bind(u.id)
+    .bind(project_id)
+    .execute(&mut *tx)
     .await?;
-    if changed.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    tx.commit().await?;
     Ok(Json(json!({"data":{"mapped":true}})))
 }
 #[derive(Deserialize)]
@@ -520,11 +620,21 @@ async fn list_activity(
     Query(p): Query<Page>,
 ) -> Result<Json<Value>, ApiError> {
     let (l, o) = pagination(p.limit, p.offset);
-    let rows=sqlx::query_as::<_,Activity>("SELECT id,project_id,source,activity_type,title,metadata,occurred_at,external_url FROM activities WHERE user_id=$1 ORDER BY occurred_at DESC,id DESC LIMIT $2 OFFSET $3").bind(u.id).bind(l).bind(o).fetch_all(&s.pool).await?;
-    let total = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM activities WHERE user_id=$1")
-        .bind(u.id)
-        .fetch_one(&s.pool)
-        .await?;
+    let rows = sqlx::query_scalar::<_, Value>(
+        "SELECT to_jsonb(a) - 'user_id' - 'dedupe_key' || jsonb_build_object('project_name', p.name)
+         FROM activities a LEFT JOIN projects p ON p.id=a.project_id AND p.user_id=a.user_id
+         WHERE a.user_id=$1 AND ($2::text IS NULL OR
+           CASE WHEN a.source IN ('snippet','note') THEN a.source ELSE a.activity_type END=$2)
+         ORDER BY a.occurred_at DESC,a.id DESC LIMIT $3 OFFSET $4"
+    ).bind(u.id).bind(&p.kind).bind(l).bind(o).fetch_all(&s.pool).await?;
+    let total = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM activities WHERE user_id=$1 AND ($2::text IS NULL OR
+         CASE WHEN source IN ('snippet','note') THEN source ELSE activity_type END=$2)",
+    )
+    .bind(u.id)
+    .bind(&p.kind)
+    .fetch_one(&s.pool)
+    .await?;
     Ok(Json(
         json!({"data":rows,"meta":{"limit":l,"offset":o,"total":total}}),
     ))
@@ -587,7 +697,7 @@ async fn project_deployments(
     ))
 }
 async fn ensure_project(s: &AppState, user: Uuid, id: Uuid) -> Result<(), ApiError> {
-    if !sqlx::query_scalar::<_, bool>(
+    if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND user_id=$2)",
     )
     .bind(id)
@@ -615,7 +725,10 @@ async fn dashboard_stats(
         .fetch_one(&s.pool)
         .await?;
     let failed = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM deployments WHERE user_id=$1 AND state='ERROR'",
+        "SELECT count(*) FROM deployments d WHERE d.user_id=$1 AND d.state='ERROR'
+         AND NOT EXISTS (SELECT 1 FROM deployments n WHERE n.user_id=d.user_id
+           AND n.vercel_project_id=d.vercel_project_id AND n.target IS NOT DISTINCT FROM d.target
+           AND (n.created_at_provider,n.id)>(d.created_at_provider,d.id))",
     )
     .bind(u.id)
     .fetch_one(&s.pool)
@@ -663,6 +776,7 @@ struct SnippetInput {
 }
 #[derive(Deserialize)]
 struct SnippetFilter {
+    language: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     q: Option<String>,
@@ -678,7 +792,22 @@ async fn list_snippets(
 ) -> Result<Json<Value>, ApiError> {
     let (l, o) = pagination(p.limit, p.offset);
     let q = p.q.unwrap_or_default();
-    let rows=sqlx::query_as::<_,Snippet>("SELECT DISTINCT s.id,s.project_id,s.title,s.description,s.content,s.language,s.favorite,s.pinned,s.copy_count,s.version,s.created_at,s.updated_at FROM snippets s LEFT JOIN snippet_tags st ON st.snippet_id=s.id LEFT JOIN tags t ON t.id=st.tag_id WHERE s.user_id=$1 AND ($2='' OR s.title ILIKE '%'||$2||'%' OR s.description ILIKE '%'||$2||'%' OR s.content ILIKE '%'||$2||'%') AND ($3::uuid IS NULL OR s.project_id=$3) AND ($4::bool IS NULL OR s.favorite=$4) AND ($5::bool IS NULL OR s.pinned=$5) AND ($6::text IS NULL OR t.name=$6) ORDER BY s.pinned DESC,s.updated_at DESC LIMIT $7 OFFSET $8").bind(u.id).bind(q).bind(p.project_id).bind(p.favorite).bind(p.pinned).bind(p.tag).bind(l).bind(o).fetch_all(&s.pool).await?;
+    let rows = sqlx::query_scalar::<_, Value>(
+        "SELECT to_jsonb(s) - 'user_id' || jsonb_build_object('tags', COALESCE(k.tags,'[]'::jsonb),
+                                                            'project_name', p.name)
+         FROM snippets s LEFT JOIN projects p ON p.id=s.project_id AND p.user_id=s.user_id
+         LEFT JOIN LATERAL (
+             SELECT jsonb_agg(t.name ORDER BY t.name) AS tags
+             FROM snippet_tags st JOIN tags t ON t.id=st.tag_id AND t.user_id=st.user_id
+             WHERE st.snippet_id=s.id AND st.user_id=s.user_id
+         ) k ON true
+         WHERE s.user_id=$1 AND ($2='' OR concat_ws(' ',s.title,s.description,s.content) ILIKE '%'||$2||'%')
+         AND ($3::uuid IS NULL OR s.project_id=$3) AND ($4::bool IS NULL OR s.favorite=$4)
+         AND ($5::bool IS NULL OR s.pinned=$5) AND ($6::text IS NULL OR k.tags ? $6)
+         AND ($7::text IS NULL OR lower(s.language)=lower($7))
+         ORDER BY s.pinned DESC,s.updated_at DESC,s.id LIMIT $8 OFFSET $9"
+    ).bind(u.id).bind(q).bind(p.project_id).bind(p.favorite).bind(p.pinned)
+        .bind(p.tag).bind(p.language).bind(l).bind(o).fetch_all(&s.pool).await?;
     Ok(Json(json!({"data":rows,"meta":{"limit":l,"offset":o}})))
 }
 async fn create_snippet(
@@ -694,7 +823,7 @@ async fn create_snippet(
     let row=sqlx::query_as::<_,Snippet>("INSERT INTO snippets(user_id,project_id,title,description,content,language,favorite,pinned) VALUES($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,false)) RETURNING id,project_id,title,description,content,language,favorite,pinned,copy_count,version,created_at,updated_at").bind(u.id).bind(i.project_id).bind(i.title).bind(i.description).bind(i.content).bind(i.language).bind(i.favorite).bind(i.pinned).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO snippet_versions(snippet_id,version,title,description,content,language) VALUES($1,1,$2,$3,$4,$5)").bind(row.id).bind(&row.title).bind(&row.description).bind(&row.content).bind(&row.language).execute(&mut *tx).await?;
     save_tags(&mut tx, u.id, row.id, i.tags.unwrap_or_default()).await?;
-    sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,dedupe_key) VALUES($1,$2,'snippet','created',$3,jsonb_build_object('snippetId',$4),now(),$5)").bind(u.id).bind(row.project_id).bind(format!("Snippet created: {}",row.title)).bind(row.id).bind(format!("snippet:{}:created",row.id)).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,dedupe_key) VALUES($1,$2,'snippet','created',$3,jsonb_build_object('snippetId',$4::uuid),now(),$5)").bind(u.id).bind(row.project_id).bind(format!("Snippet created: {}",row.title)).bind(row.id).bind(format!("snippet:{}:created",row.id)).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({"data":row}))))
 }
@@ -729,6 +858,34 @@ async fn update_snippet(
     tx.commit().await?;
     Ok(Json(json!({"data":row})))
 }
+#[derive(Deserialize)]
+struct SnippetFlags {
+    favorite: Option<bool>,
+    pinned: Option<bool>,
+}
+
+async fn update_snippet_flags(
+    State(s): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthUser>,
+    Path(id): Path<Uuid>,
+    Json(flags): Json<SnippetFlags>,
+) -> Result<StatusCode, ApiError> {
+    let updated = sqlx::query(
+        "UPDATE snippets SET favorite=COALESCE($3,favorite), pinned=COALESCE($4,pinned)
+         WHERE id=$1 AND user_id=$2",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(flags.favorite)
+    .bind(flags.pinned)
+    .execute(&s.pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn delete_snippet(
     State(s): State<AppState>,
     axum::Extension(u): axum::Extension<AuthUser>,
@@ -750,7 +907,7 @@ async fn snippet_versions(
     Path(id): Path<Uuid>,
     Query(p): Query<Page>,
 ) -> Result<Json<Value>, ApiError> {
-    if sqlx::query_scalar::<_, bool>(
+    if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM snippets WHERE id=$1 AND user_id=$2)",
     )
     .bind(id)
@@ -856,7 +1013,7 @@ async fn create_note(
     ensure_project(&s, u.id, pid).await?;
     let mut tx = s.pool.begin().await?;
     let n=sqlx::query_as::<_,Note>("INSERT INTO project_notes(user_id,project_id,title,content,note_type) VALUES($1,$2,$3,$4,$5) RETURNING id,project_id,title,content,note_type,created_at,updated_at").bind(u.id).bind(pid).bind(i.title).bind(i.content).bind(i.note_type).fetch_one(&mut *tx).await?;
-    sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,dedupe_key) VALUES($1,$2,'note','created',$3,jsonb_build_object('noteId',$4),now(),$5)").bind(u.id).bind(pid).bind(format!("Note created: {}",n.title)).bind(n.id).bind(format!("note:{}:created",n.id)).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,dedupe_key) VALUES($1,$2,'note','created',$3,jsonb_build_object('noteId',$4::uuid),now(),$5)").bind(u.id).bind(pid).bind(format!("Note created: {}",n.title)).bind(n.id).bind(format!("note:{}:created",n.id)).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({"data":n}))))
 }
@@ -870,7 +1027,7 @@ async fn update_note(
     validate(&i)?;
     let note = sqlx::query_as::<_, Note>("UPDATE project_notes SET title=$3,content=$4,note_type=$5,updated_at=now() WHERE id=$1 AND user_id=$2 RETURNING id,project_id,title,content,note_type,created_at,updated_at")
         .bind(id).bind(u.id).bind(i.title).bind(i.content).bind(i.note_type).fetch_optional(&s.pool).await?.ok_or(ApiError::NotFound)?;
-    sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,dedupe_key) VALUES($1,$2,'note','updated',$3,jsonb_build_object('noteId',$4),now(),$5)")
+    sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,dedupe_key) VALUES($1,$2,'note','updated',$3,jsonb_build_object('noteId',$4::uuid),now(),$5)")
         .bind(u.id).bind(note.project_id).bind(format!("Note updated: {}", note.title)).bind(note.id).bind(format!("note:{}:updated:{}",note.id,note.updated_at.timestamp())).execute(&s.pool).await?;
     Ok(Json(json!({"data":note})))
 }
@@ -897,6 +1054,7 @@ struct DeploymentFilter {
     offset: Option<i64>,
     project_id: Option<Uuid>,
     state: Option<String>,
+    attention: Option<bool>,
 }
 async fn list_deployments(
     State(s): State<AppState>,
@@ -920,7 +1078,7 @@ async fn list_deployments(
         return Err(ApiError::Validation("Unknown deployment state".into()));
     }
     let (l, o) = pagination(p.limit, p.offset);
-    let rows=sqlx::query("SELECT d.id,d.provider_deployment_id,d.state,d.target,d.url,d.source,d.commit_sha,d.commit_message,d.error_message,d.created_at_provider,d.ready_at,v.name AS project_name,v.project_id FROM deployments d JOIN vercel_projects v ON v.id=d.vercel_project_id WHERE d.user_id=$1 AND ($2::uuid IS NULL OR v.project_id=$2) AND ($3::text IS NULL OR d.state=$3) ORDER BY d.created_at_provider DESC LIMIT $4 OFFSET $5").bind(u.id).bind(p.project_id).bind(p.state).bind(l).bind(o).fetch_all(&s.pool).await?;
+    let rows=sqlx::query("SELECT d.id,d.provider_deployment_id,d.state,d.target,d.url,d.source,d.commit_sha,d.commit_message,d.error_message,d.created_at_provider,d.ready_at,v.name AS project_name,v.project_id FROM deployments d JOIN vercel_projects v ON v.id=d.vercel_project_id WHERE d.user_id=$1 AND ($2::uuid IS NULL OR v.project_id=$2) AND ($3::text IS NULL OR d.state=$3) AND (NOT $4 OR (d.state='ERROR' AND NOT EXISTS (SELECT 1 FROM deployments n WHERE n.user_id=d.user_id AND n.vercel_project_id=d.vercel_project_id AND n.target IS NOT DISTINCT FROM d.target AND (n.created_at_provider,n.id)>(d.created_at_provider,d.id)))) ORDER BY d.created_at_provider DESC,d.id DESC LIMIT $5 OFFSET $6").bind(u.id).bind(p.project_id).bind(p.state).bind(p.attention.unwrap_or(false)).bind(l).bind(o).fetch_all(&s.pool).await?;
     let mut data = Vec::new();
     for r in rows {
         use sqlx::Row;
@@ -946,20 +1104,43 @@ async fn search(
         ));
     }
     let l = p.limit.unwrap_or(20).clamp(1, 50);
-    let rows=sqlx::query("(SELECT 'project' AS kind,id,title AS label,COALESCE(description,'') AS detail,'/projects/'||id::text AS href,updated_at AS rank_at FROM projects WHERE user_id=$1 AND (name ILIKE '%'||$2||'%' OR description ILIKE '%'||$2||'%')) UNION ALL (SELECT 'snippet',id,title,COALESCE(description,''),'/snippets/'||id::text,updated_at FROM snippets WHERE user_id=$1 AND (title ILIKE '%'||$2||'%' OR description ILIKE '%'||$2||'%' OR content ILIKE '%'||$2||'%')) UNION ALL (SELECT 'note',id,title,left(content,180),'/projects/'||project_id::text||'?note='||id::text,updated_at FROM project_notes WHERE user_id=$1 AND (title ILIKE '%'||$2||'%' OR content ILIKE '%'||$2||'%')) ORDER BY rank_at DESC LIMIT $3").bind(u.id).bind(q).bind(l).fetch_all(&s.pool).await?;
-    let mut data = Vec::new();
-    for r in rows {
-        use sqlx::Row;
-        data.push(json!({"type":r.try_get::<String,_>("kind")?,"id":r.try_get::<Uuid,_>("id")?,"title":r.try_get::<String,_>("label")?,"description":r.try_get::<String,_>("detail")?,"href":r.try_get::<String,_>("href")?}));
-    }
+    let data = sqlx::query_scalar::<_, Value>(
+        "SELECT to_jsonb(hit) - 'ranked_at' FROM (
+           SELECT 'project' AS type,id,name AS title,description,id AS project_id,
+                  '/projects/'||id AS href,updated_at AS ranked_at
+           FROM projects WHERE user_id=$1 AND concat_ws(' ',name,description) ILIKE '%'||$2||'%'
+           UNION ALL
+           SELECT 'snippet',id,title,description,project_id,'/snippets?open='||id,updated_at
+           FROM snippets WHERE user_id=$1 AND concat_ws(' ',title,description,content) ILIKE '%'||$2||'%'
+           UNION ALL
+           SELECT 'note',id,title,left(content,180),project_id,
+                  '/projects/'||project_id||'?tab=notes#note-'||id,updated_at
+           FROM project_notes WHERE user_id=$1 AND concat_ws(' ',title,content) ILIKE '%'||$2||'%'
+         ) hit ORDER BY ranked_at DESC,id LIMIT $3",
+    ).bind(u.id).bind(q).bind(l).fetch_all(&s.pool).await?;
     Ok(Json(json!({"data":data})))
+}
+
+async fn vercel_projects(
+    State(s): State<AppState>,
+    axum::Extension(user): axum::Extension<AuthUser>,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>, ApiError> {
+    let (limit, offset) = pagination(page.limit, page.offset);
+    let rows = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('provider_project_id',provider_project_id,'name',name,'project_id',project_id)
+         FROM vercel_projects WHERE user_id=$1 ORDER BY name,id LIMIT $2 OFFSET $3"
+    ).bind(user.id).bind(limit).bind(offset).fetch_all(&s.pool).await?;
+    Ok(Json(
+        json!({"data":rows,"meta":{"limit":limit,"offset":offset}}),
+    ))
 }
 
 async fn integrations(
     State(s): State<AppState>,
     axum::Extension(u): axum::Extension<AuthUser>,
 ) -> Result<Json<Value>, ApiError> {
-    let rows = sqlx::query("SELECT provider,status,last_sync_at,last_error,(access_token_ciphertext IS NOT NULL) AS configured FROM integration_settings WHERE user_id=$1")
+    let rows = sqlx::query("SELECT provider,CASE WHEN status='syncing' AND updated_at < now()-interval '2 minutes' THEN 'failed' ELSE status END AS status,last_sync_at,CASE WHEN status='syncing' AND updated_at < now()-interval '2 minutes' THEN 'Synchronization timed out' ELSE last_error END AS last_error,(access_token_ciphertext IS NOT NULL) AS configured FROM integration_settings WHERE user_id=$1")
     .bind(u.id)
     .fetch_all(&s.pool)
     .await?;
@@ -996,7 +1177,7 @@ async fn save_integration(
     validate(&i)?;
     verify_provider_token(&s, &provider, &i.access_token).await?;
     let encrypted = encrypt_token(&s, i.access_token.as_bytes())?;
-    sqlx::query("INSERT INTO integration_settings(user_id,provider,status,access_token_ciphertext,team_id) VALUES($1,$2,'configured',$3,$4) ON CONFLICT(user_id,provider) DO UPDATE SET status='configured',access_token_ciphertext=EXCLUDED.access_token_ciphertext,team_id=EXCLUDED.team_id,last_error=NULL,updated_at=now()")
+    sqlx::query("INSERT INTO integration_settings(user_id,provider,status,access_token_ciphertext,team_id) VALUES($1,$2,'configured',$3,$4) ON CONFLICT(user_id,provider) DO UPDATE SET status='configured',access_token_ciphertext=EXCLUDED.access_token_ciphertext,team_id=EXCLUDED.team_id,cursor='{}'::jsonb,last_error=NULL,updated_at=now()")
         .bind(u.id).bind(provider).bind(encrypted).bind(i.team_id).execute(&s.pool).await?;
     Ok(Json(json!({"data":{"configured":true}})))
 }
@@ -1022,7 +1203,7 @@ async fn delete_integration(
     if !["github", "vercel"].contains(&provider.as_str()) {
         return Err(ApiError::NotFound);
     }
-    let r=sqlx::query("UPDATE integration_settings SET status='not_configured',access_token_ciphertext=NULL,team_id=NULL,last_error=NULL,updated_at=now() WHERE user_id=$1 AND provider=$2").bind(u.id).bind(provider).execute(&s.pool).await?;
+    let r=sqlx::query("UPDATE integration_settings SET status='not_configured',access_token_ciphertext=NULL,team_id=NULL,cursor='{}'::jsonb,last_error=NULL,updated_at=now() WHERE user_id=$1 AND provider=$2").bind(u.id).bind(provider).execute(&s.pool).await?;
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
@@ -1076,20 +1257,38 @@ struct SyncReport {
     imported: usize,
     updated: usize,
     activities: usize,
+    has_more: bool,
+    #[serde(skip)]
+    next_cursor: Option<i64>,
 }
 async fn sync_github(
     State(s): State<AppState>,
     axum::Extension(u): axum::Extension<AuthUser>,
 ) -> Result<Json<Value>, ApiError> {
     let (token, _) = provider_credentials(&s, u.id, "github").await?;
-    begin_sync(&s, u.id, "github").await?;
-    let result = sync_github_inner(&s, u.id, &token).await;
-    finish_sync(&s, u.id, "github", &result).await;
+    let job = begin_sync(&s, u.id, "github").await?;
+    let result = bounded_sync(sync_github_inner(&s, u.id, &token)).await;
+    finish_sync(&s, job, &result).await?;
     result.map(|report| Json(json!({"data":{"sync":report,"status":"succeeded"}})))
 }
 
+fn github_repo_endpoint(owner: &str, name: &str, resource: &str) -> Result<url::Url, ApiError> {
+    let mut url = url::Url::parse("https://api.github.com/repos/").map_err(anyhow::Error::from)?;
+    url.path_segments_mut()
+        .map_err(|_| ApiError::Provider("Invalid GitHub URL".into()))?
+        .pop_if_empty()
+        .push(owner)
+        .push(name)
+        .push(resource);
+    Ok(url)
+}
+
 async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<SyncReport, ApiError> {
-    let url = "https://api.github.com/user/repos?per_page=100&sort=updated&direction=desc&affiliation=owner,collaborator,organization";
+    const PAGE_SIZE: usize = 8;
+    let page = sync_cursor(s, user, "github").await?.unwrap_or(1);
+    let url = format!(
+        "https://api.github.com/user/repos?per_page={PAGE_SIZE}&page={page}&sort=full_name&direction=asc&affiliation=owner,collaborator,organization"
+    );
     let repos = provider_json(
         s.http
             .get(url)
@@ -1106,6 +1305,8 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
         imported: 0,
         updated: 0,
         activities: 0,
+        has_more: array.len() == PAGE_SIZE,
+        next_cursor: (array.len() == PAGE_SIZE).then_some(page + 1),
     };
     for repo in array {
         let Some(github_id) = repo.get("id").and_then(Value::as_i64) else {
@@ -1122,12 +1323,13 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
         if owner.is_empty() || name.is_empty() {
             continue;
         }
+        let mut tx = s.pool.begin().await?;
         let old = sqlx::query(
             "SELECT id,project_id FROM github_repositories WHERE user_id=$1 AND github_id=$2",
         )
         .bind(user)
         .bind(github_id)
-        .fetch_optional(&s.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let project_id = if let Some(r) = &old {
             use sqlx::Row;
@@ -1143,7 +1345,7 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
             .bind(user)
             .bind(name)
             .bind(repo.get("description").and_then(Value::as_str))
-            .fetch_one(&s.pool)
+            .fetch_one(&mut *tx)
             .await?
         } else {
             project_id
@@ -1166,60 +1368,80 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
         let repo_id=sqlx::query_scalar::<_,Uuid>("INSERT INTO github_repositories(user_id,project_id,github_id,owner,name,full_name,description,visibility,default_branch,primary_language,topics,html_url,created_at_provider,updated_at_provider,pushed_at,open_issues_count,last_synced_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now()) ON CONFLICT(user_id,github_id) DO UPDATE SET project_id=COALESCE(github_repositories.project_id,EXCLUDED.project_id),owner=EXCLUDED.owner,name=EXCLUDED.name,full_name=EXCLUDED.full_name,description=EXCLUDED.description,visibility=EXCLUDED.visibility,default_branch=EXCLUDED.default_branch,primary_language=EXCLUDED.primary_language,topics=EXCLUDED.topics,html_url=EXCLUDED.html_url,created_at_provider=EXCLUDED.created_at_provider,updated_at_provider=EXCLUDED.updated_at_provider,pushed_at=EXCLUDED.pushed_at,open_issues_count=EXCLUDED.open_issues_count,last_synced_at=now(),updated_at=now() RETURNING id")
             .bind(user).bind(project_id).bind(github_id).bind(owner).bind(name).bind(full_name).bind(repo.get("description").and_then(Value::as_str)).bind(visibility)
             .bind(repo.get("default_branch").and_then(Value::as_str)).bind(repo.get("language").and_then(Value::as_str)).bind(topics)
-            .bind(repository_url).bind(parse_dt(repo.get("created_at"))).bind(parse_dt(repo.get("updated_at"))).bind(parse_dt(repo.get("pushed_at"))).bind(repo.get("open_issues_count").and_then(Value::as_i64).unwrap_or(0) as i32).fetch_one(&s.pool).await?;
+            .bind(repository_url).bind(parse_dt(repo.get("created_at"))).bind(parse_dt(repo.get("updated_at"))).bind(parse_dt(repo.get("pushed_at"))).bind(repo.get("open_issues_count").and_then(Value::as_i64).unwrap_or(0) as i32).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         if old.is_some() {
             report.updated += 1
         } else {
             report.imported += 1
         }
-        let last=sqlx::query_scalar::<_,Option<String>>("SELECT cursor->>'github_since' FROM integration_settings WHERE user_id=$1 AND provider='github'").bind(user).fetch_optional(&s.pool).await?.flatten().and_then(|v|DateTime::parse_from_rfc3339(&v).ok().map(|dt|dt.with_timezone(&Utc))).map(|dt|dt-chrono::Duration::days(2));
-        let mut commits_url =
-            format!("https://api.github.com/repos/{full_name}/commits?per_page=30");
-        if let Some(last) = last {
-            commits_url.push_str("&since=");
-            commits_url.push_str(
-                &url::form_urlencoded::byte_serialize(last.to_rfc3339().as_bytes())
-                    .collect::<String>(),
-            );
-        }
-        let commits = provider_json(
-            s.http
-                .get(commits_url)
-                .bearer_auth(token)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28"),
+        let last = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT max(committed_at) FROM commits WHERE repository_id=$1 AND user_id=$2",
         )
-        .await?;
+        .bind(repo_id)
+        .bind(user)
+        .fetch_one(&s.pool)
+        .await?
+        .map(|last| last - chrono::Duration::days(2));
+        let mut commits_url = github_repo_endpoint(owner, name, "commits")?;
+        commits_url.query_pairs_mut().append_pair("per_page", "30");
+        if let Some(last) = last {
+            commits_url
+                .query_pairs_mut()
+                .append_pair("since", &last.to_rfc3339());
+        }
+        let response = s
+            .http
+            .get(commits_url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|_| ApiError::Provider("GitHub commit request failed".into()))?;
+        let commits = if response.status() == StatusCode::CONFLICT {
+            json!([])
+        } else {
+            provider_response(response).await?
+        };
         for c in commits.as_array().into_iter().flatten() {
             let sha = c.get("sha").and_then(Value::as_str).unwrap_or("");
             let message = c
                 .pointer("/commit/message")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let at = parse_dt(c.pointer("/commit/committer/date")).unwrap_or_else(Utc::now);
+            let Some(at) = parse_dt(c.pointer("/commit/committer/date")) else {
+                continue;
+            };
             if sha.is_empty() || message.is_empty() {
                 continue;
             }
             let commit_url = valid_github_url(c.get("html_url").and_then(Value::as_str))
                 .unwrap_or_else(|| "https://github.com".to_string());
+            let mut tx = s.pool.begin().await?;
             let inserted=sqlx::query("INSERT INTO commits(user_id,repository_id,sha,message,author_name,author_email,committed_at,html_url) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(repository_id,sha) DO NOTHING")
-                .bind(user).bind(repo_id).bind(sha).bind(message).bind(c.pointer("/commit/author/name").and_then(Value::as_str)).bind(c.pointer("/commit/author/email").and_then(Value::as_str)).bind(at).bind(commit_url).execute(&s.pool).await?;
+                .bind(user).bind(repo_id).bind(sha).bind(message).bind(c.pointer("/commit/author/name").and_then(Value::as_str)).bind(c.pointer("/commit/author/email").and_then(Value::as_str)).bind(at).bind(commit_url).execute(&mut *tx).await?;
             if inserted.rows_affected() > 0 {
                 report.activities += 1;
-                let _=sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,external_url,dedupe_key) VALUES($1,$2,'github','commit',$3,jsonb_build_object('sha',$4,'repository',$5),$6,$7,$8) ON CONFLICT(user_id,dedupe_key) DO NOTHING").bind(user).bind(project_id).bind(message.lines().next().unwrap_or("Commit")).bind(sha).bind(full_name).bind(at).bind(valid_github_url(c.get("html_url").and_then(Value::as_str))).bind(format!("github:commit:{sha}")).execute(&s.pool).await?;
+                let _=sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,external_url,dedupe_key) VALUES($1,$2,'github','commit',$3,jsonb_build_object('sha',$4::text,'repository',$5::text),$6,$7,$8) ON CONFLICT(user_id,dedupe_key) DO NOTHING").bind(user).bind(project_id).bind(message.lines().next().unwrap_or("Commit")).bind(sha).bind(full_name).bind(at).bind(valid_github_url(c.get("html_url").and_then(Value::as_str))).bind(format!("github:commit:{github_id}:{sha}")).execute(&mut *tx).await?;
             }
+            tx.commit().await?;
         }
-        let issues_url = format!(
-            "https://api.github.com/repos/{full_name}/issues?state=all&per_page=20&sort=updated&direction=desc"
-        );
-        if let Ok(issues) = provider_json(
-            s.http
-                .get(issues_url)
-                .bearer_auth(token)
-                .header("Accept", "application/vnd.github+json"),
-        )
-        .await
-        {
+        if repo.get("has_issues").and_then(Value::as_bool) != Some(false) {
+            let mut issues_url = github_repo_endpoint(owner, name, "issues")?;
+            issues_url.query_pairs_mut().extend_pairs([
+                ("state", "all"),
+                ("per_page", "20"),
+                ("sort", "updated"),
+                ("direction", "desc"),
+            ]);
+            let issues = provider_json(
+                s.http
+                    .get(issues_url)
+                    .bearer_auth(token)
+                    .header("Accept", "application/vnd.github+json"),
+            )
+            .await?;
             for issue in issues.as_array().into_iter().flatten() {
                 let Some(number) = issue.get("number").and_then(Value::as_i64) else {
                     continue;
@@ -1227,9 +1449,11 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
                 let is_pr = issue.get("pull_request").is_some();
                 let ty = if is_pr { "pull_request" } else { "issue" };
                 let title = issue.get("title").and_then(Value::as_str).unwrap_or(ty);
-                let at = parse_dt(issue.get("updated_at")).unwrap_or_else(Utc::now);
-                let key = format!("github:{ty}:{full_name}:{number}");
-                let added=sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,external_url,dedupe_key) VALUES($1,$2,'github',$3,$4,jsonb_build_object('number',$5,'state',$6,'repository',$7),$8,$9,$10) ON CONFLICT(user_id,dedupe_key) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,occurred_at=EXCLUDED.occurred_at").bind(user).bind(project_id).bind(ty).bind(title).bind(number).bind(issue.get("state").and_then(Value::as_str).unwrap_or("unknown")).bind(full_name).bind(at).bind(valid_github_url(issue.get("html_url").and_then(Value::as_str))).bind(key).execute(&s.pool).await?;
+                let Some(at) = parse_dt(issue.get("updated_at")) else {
+                    continue;
+                };
+                let key = format!("github:{ty}:{github_id}:{number}");
+                let added=sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,external_url,dedupe_key) VALUES($1,$2,'github',$3,$4,jsonb_build_object('number',$5::bigint,'state',$6::text,'repository',$7::text),$8,$9,$10) ON CONFLICT(user_id,dedupe_key) DO UPDATE SET title=EXCLUDED.title,metadata=EXCLUDED.metadata,occurred_at=EXCLUDED.occurred_at").bind(user).bind(project_id).bind(ty).bind(title).bind(number).bind(issue.get("state").and_then(Value::as_str).unwrap_or("unknown")).bind(full_name).bind(at).bind(valid_github_url(issue.get("html_url").and_then(Value::as_str))).bind(key).execute(&s.pool).await?;
                 report.activities += added.rows_affected() as usize;
             }
         }
@@ -1242,9 +1466,9 @@ async fn sync_vercel(
     axum::Extension(u): axum::Extension<AuthUser>,
 ) -> Result<Json<Value>, ApiError> {
     let (token, team_id) = provider_credentials(&s, u.id, "vercel").await?;
-    begin_sync(&s, u.id, "vercel").await?;
-    let result = sync_vercel_inner(&s, u.id, &token, team_id.as_deref()).await;
-    finish_sync(&s, u.id, "vercel", &result).await;
+    let job = begin_sync(&s, u.id, "vercel").await?;
+    let result = bounded_sync(sync_vercel_inner(&s, u.id, &token, team_id.as_deref())).await;
+    finish_sync(&s, job, &result).await?;
     result.map(|report| Json(json!({"data":{"sync":report,"status":"succeeded"}})))
 }
 async fn sync_vercel_inner(
@@ -1253,21 +1477,27 @@ async fn sync_vercel_inner(
     token: &str,
     team_id: Option<&str>,
 ) -> Result<SyncReport, ApiError> {
-    let mut url = "https://api.vercel.com/v9/projects?limit=100".to_string();
+    let mut url = "https://api.vercel.com/v9/projects?limit=8".to_string();
     if let Some(team) = team_id {
         url.push_str("&teamId=");
         url.push_str(&url::form_urlencoded::byte_serialize(team.as_bytes()).collect::<String>());
+    }
+    if let Some(cursor) = sync_cursor(s, user, "vercel").await? {
+        url.push_str(&format!("&until={cursor}"));
     }
     let body = provider_json(s.http.get(url).bearer_auth(token)).await?;
     let projects = body
         .get("projects")
         .and_then(Value::as_array)
         .ok_or_else(|| ApiError::Provider("Unexpected Vercel response".into()))?;
+    let next_cursor = body.pointer("/pagination/next").and_then(Value::as_i64);
     let mut report = SyncReport {
         provider: "vercel",
         imported: 0,
         updated: 0,
         activities: 0,
+        has_more: next_cursor.is_some(),
+        next_cursor,
     };
     for p in projects {
         let Some(pid) = p.get("id").and_then(Value::as_str) else {
@@ -1285,7 +1515,7 @@ async fn sync_vercel_inner(
             } else {
                 repo.clone()
             };
-            sqlx::query_scalar::<_,Option<Uuid>>("SELECT project_id FROM github_repositories WHERE user_id=$1 AND (full_name=$2 OR name=$3) ORDER BY (full_name=$2) DESC LIMIT 1").bind(user).bind(&full).bind(repo).fetch_optional(&s.pool).await?.flatten()
+            sqlx::query_scalar::<_,Option<Uuid>>("SELECT project_id FROM github_repositories WHERE user_id=$1 AND lower(full_name)=lower($2) ORDER BY id LIMIT 1").bind(user).bind(&full).fetch_optional(&s.pool).await?.flatten()
         } else {
             None
         };
@@ -1300,7 +1530,7 @@ async fn sync_vercel_inner(
             .pointer("/targets/production/alias/0")
             .and_then(Value::as_str)
             .and_then(valid_vercel_domain);
-        let internal=sqlx::query_scalar::<_,Uuid>("INSERT INTO vercel_projects(user_id,project_id,provider_project_id,name,framework,git_repo,production_domain,last_synced_at) VALUES($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT(user_id,provider_project_id) DO UPDATE SET project_id=COALESCE(EXCLUDED.project_id,vercel_projects.project_id),name=EXCLUDED.name,framework=EXCLUDED.framework,git_repo=EXCLUDED.git_repo,production_domain=EXCLUDED.production_domain,last_synced_at=now(),updated_at=now() RETURNING id").bind(user).bind(project_id).bind(pid).bind(name).bind(p.get("framework").and_then(Value::as_str)).bind(&git_repo).bind(production_domain).fetch_one(&s.pool).await?;
+        let (internal, project_id)=sqlx::query_as::<_,(Uuid, Option<Uuid>)>("INSERT INTO vercel_projects(user_id,project_id,provider_project_id,name,framework,git_repo,production_domain,last_synced_at) VALUES($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT(user_id,provider_project_id) DO UPDATE SET project_id=COALESCE(vercel_projects.project_id,EXCLUDED.project_id),name=EXCLUDED.name,framework=EXCLUDED.framework,git_repo=EXCLUDED.git_repo,production_domain=EXCLUDED.production_domain,last_synced_at=now(),updated_at=now() RETURNING id,project_id").bind(user).bind(project_id).bind(pid).bind(name).bind(p.get("framework").and_then(Value::as_str)).bind(&git_repo).bind(production_domain).fetch_one(&s.pool).await?;
         if old.is_some() {
             report.updated += 1
         } else {
@@ -1328,6 +1558,7 @@ async fn sync_vercel_inner(
             };
             let state = match d
                 .get("state")
+                .or_else(|| d.get("readyState"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_uppercase()
@@ -1341,11 +1572,18 @@ async fn sync_vercel_inner(
                 "INITIALIZING" => "INITIALIZING",
                 _ => "UNKNOWN",
             };
-            let at = d
+            let Some(at) = d
                 .get("createdAt")
+                .or_else(|| d.get("created"))
                 .and_then(Value::as_i64)
-                .map(|ms| DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now))
-                .unwrap_or_else(Utc::now);
+                .and_then(DateTime::from_timestamp_millis)
+            else {
+                continue;
+            };
+            let ready_at = d
+                .get("ready")
+                .and_then(Value::as_i64)
+                .and_then(DateTime::from_timestamp_millis);
             let domain = d.get("url").and_then(Value::as_str).map(|v| {
                 if v.starts_with("https://") {
                     v.to_string()
@@ -1363,10 +1601,10 @@ async fn sync_vercel_inner(
             .bind(did)
             .fetch_optional(&s.pool)
             .await?;
-            sqlx::query("INSERT INTO deployments(user_id,vercel_project_id,provider_deployment_id,state,target,url,source,commit_sha,commit_message,error_message,created_at_provider,ready_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(user_id,provider_deployment_id) DO UPDATE SET state=EXCLUDED.state,target=EXCLUDED.target,url=EXCLUDED.url,source=EXCLUDED.source,commit_sha=EXCLUDED.commit_sha,commit_message=EXCLUDED.commit_message,error_message=EXCLUDED.error_message,ready_at=EXCLUDED.ready_at").bind(user).bind(internal).bind(did).bind(state).bind(d.get("target").and_then(Value::as_str)).bind(external.as_deref()).bind(d.pointer("/meta/githubCommitRef").and_then(Value::as_str)).bind(d.pointer("/meta/githubCommitSha").and_then(Value::as_str)).bind(d.pointer("/meta/githubCommitMessage").and_then(Value::as_str)).bind(d.get("errorMessage").and_then(Value::as_str)).bind(at).bind(if state=="READY"{Some(at)}else{None}).execute(&s.pool).await?;
+            sqlx::query("INSERT INTO deployments(user_id,vercel_project_id,provider_deployment_id,state,target,url,source,commit_sha,commit_message,error_message,created_at_provider,ready_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(user_id,provider_deployment_id) DO UPDATE SET state=EXCLUDED.state,target=EXCLUDED.target,url=EXCLUDED.url,source=EXCLUDED.source,commit_sha=EXCLUDED.commit_sha,commit_message=EXCLUDED.commit_message,error_message=EXCLUDED.error_message,ready_at=EXCLUDED.ready_at").bind(user).bind(internal).bind(did).bind(state).bind(d.get("target").and_then(Value::as_str)).bind(external.as_deref()).bind(d.pointer("/meta/githubCommitRef").and_then(Value::as_str)).bind(d.pointer("/meta/githubCommitSha").and_then(Value::as_str)).bind(d.pointer("/meta/githubCommitMessage").and_then(Value::as_str)).bind(d.get("errorMessage").and_then(Value::as_str)).bind(at).bind(ready_at).execute(&s.pool).await?;
             if previous.as_deref() != Some(state) {
                 let key = format!("vercel:{did}:{state}");
-                sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,external_url,dedupe_key) VALUES($1,$2,'vercel','deployment',$3,jsonb_build_object('state',$4,'deploymentId',$5),$6,$7,$8) ON CONFLICT(user_id,dedupe_key) DO NOTHING").bind(user).bind(project_id).bind(format!("Deployment {state}: {name}")).bind(state).bind(did).bind(at).bind(external).bind(key).execute(&s.pool).await?;
+                sqlx::query("INSERT INTO activities(user_id,project_id,source,activity_type,title,metadata,occurred_at,external_url,dedupe_key) VALUES($1,$2,'vercel','deployment',$3,jsonb_build_object('state',$4::text,'deploymentId',$5::text),$6,$7,$8) ON CONFLICT(user_id,dedupe_key) DO NOTHING").bind(user).bind(project_id).bind(format!("Deployment {state}: {name}")).bind(state).bind(did).bind(at).bind(external).bind(key).execute(&s.pool).await?;
                 report.activities += 1;
             }
         }
@@ -1379,6 +1617,10 @@ async fn provider_json(request: reqwest::RequestBuilder) -> Result<Value, ApiErr
         .send()
         .await
         .map_err(|e| ApiError::Provider(e.to_string()))?;
+    provider_response(response).await
+}
+
+async fn provider_response(response: reqwest::Response) -> Result<Value, ApiError> {
     if response.status() == reqwest::StatusCode::FORBIDDEN
         && let Some(rem) = response
             .headers()
@@ -1440,25 +1682,62 @@ fn valid_vercel_domain(value: &str) -> Option<String> {
 async fn begin_sync(s: &AppState, user: Uuid, provider: &str) -> Result<Uuid, ApiError> {
     let id = Uuid::new_v4();
     let mut tx = s.pool.begin().await?;
+    sqlx::query("UPDATE sync_jobs SET status='failed',finished_at=now(),error_message='Synchronization timed out'
+                 WHERE user_id=$1 AND provider=$2 AND status='running' AND started_at < now()-interval '2 minutes'")
+        .bind(user).bind(provider).execute(&mut *tx).await?;
     let r=sqlx::query("INSERT INTO sync_jobs(id,user_id,provider,status) VALUES($1,$2,$3,'running') ON CONFLICT DO NOTHING").bind(id).bind(user).bind(provider).execute(&mut *tx).await?;
     if r.rows_affected() == 0 {
         tx.rollback().await?;
-        return Err(ApiError::Validation(
-            "A synchronization for this provider is already running".into(),
-        ));
+        return Err(ApiError::SyncInProgress);
     }
     sqlx::query("INSERT INTO integration_settings(user_id,provider,status) VALUES($1,$2,'syncing') ON CONFLICT(user_id,provider) DO UPDATE SET status='syncing',last_error=NULL,updated_at=now()").bind(user).bind(provider).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(id)
 }
-async fn finish_sync<T>(s: &AppState, user: Uuid, provider: &str, result: &Result<T, ApiError>) {
-    let (status, error) = if result.is_ok() {
-        ("succeeded", None)
-    } else {
-        ("failed", Some("Synchronization failed"))
+async fn sync_cursor(s: &AppState, user: Uuid, provider: &str) -> Result<Option<i64>, ApiError> {
+    Ok(sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT (cursor->>'next_page')::bigint FROM integration_settings WHERE user_id=$1 AND provider=$2",
+    ).bind(user).bind(provider).fetch_optional(&s.pool).await?.flatten())
+}
+
+async fn bounded_sync(
+    work: impl Future<Output = Result<SyncReport, ApiError>>,
+) -> Result<SyncReport, ApiError> {
+    tokio::time::timeout(Duration::from_secs(40), work)
+        .await
+        .map_err(|_| ApiError::SyncTimeout)?
+}
+
+async fn finish_sync(
+    s: &AppState,
+    job: Uuid,
+    result: &Result<SyncReport, ApiError>,
+) -> Result<(), ApiError> {
+    let (status, error) = match result {
+        Ok(_) => ("succeeded", None),
+        Err(ApiError::SyncTimeout) => ("failed", Some("Synchronization timed out")),
+        Err(_) => ("failed", Some("Synchronization failed")),
     };
-    let _=sqlx::query("UPDATE sync_jobs SET status=$2,finished_at=now(),error_message=$3 WHERE user_id=$1 AND provider=$4 AND status='running'").bind(user).bind(status).bind(error).bind(provider).execute(&s.pool).await;
-    let _=sqlx::query("INSERT INTO integration_settings(user_id,provider,status,last_sync_at,last_error,cursor) VALUES($1,$2,$3,CASE WHEN $3='succeeded' THEN now() ELSE NULL END,$4,CASE WHEN $3='succeeded' AND $2='github' THEN jsonb_build_object('github_since',now()) ELSE '{}'::jsonb END) ON CONFLICT(user_id,provider) DO UPDATE SET status=EXCLUDED.status,last_sync_at=CASE WHEN EXCLUDED.status='succeeded' THEN now() ELSE integration_settings.last_sync_at END,last_error=EXCLUDED.last_error,cursor=CASE WHEN EXCLUDED.status='succeeded' AND $2='github' THEN jsonb_build_object('github_since',now()) ELSE integration_settings.cursor END,updated_at=now()").bind(user).bind(provider).bind(status).bind(error).execute(&s.pool).await;
+    let mut tx = s.pool.begin().await?;
+    sqlx::query(
+        "WITH completed AS (
+           UPDATE sync_jobs SET status=$2,finished_at=now(),error_message=$3
+           WHERE id=$1 AND status='running' RETURNING user_id,provider
+         )
+         UPDATE integration_settings AS i SET status=$2,last_error=$3,updated_at=now(),
+           last_sync_at=CASE WHEN $2='succeeded' THEN now() ELSE i.last_sync_at END,
+           cursor=CASE WHEN $2='succeeded' THEN jsonb_build_object('next_page',$4::bigint) ELSE i.cursor END
+         FROM completed c WHERE i.user_id=c.user_id AND i.provider=c.provider
+           AND i.status='syncing' AND i.access_token_ciphertext IS NOT NULL",
+    )
+    .bind(job)
+    .bind(status)
+    .bind(error)
+    .bind(result.as_ref().ok().and_then(|report| report.next_cursor))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 async fn cron_sync(
     State(s): State<AppState>,
@@ -1474,24 +1753,37 @@ async fn cron_sync(
     if got.as_bytes().ct_eq(&s.config.cron_secret).unwrap_u8() != 1 {
         return Err(ApiError::Unauthorized);
     }
-    let users = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users")
-        .fetch_all(&s.pool)
-        .await?;
+    // Select the least recently attempted credentials first so later accounts are not starved.
+    let due = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT i.user_id,i.provider FROM integration_settings i
+         WHERE i.access_token_ciphertext IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM sync_jobs j WHERE j.user_id=i.user_id
+             AND j.provider=i.provider AND j.status='running' AND j.started_at>=now()-interval '2 minutes')
+         ORDER BY (SELECT max(j.started_at) FROM sync_jobs j
+                   WHERE j.user_id=i.user_id AND j.provider=i.provider) NULLS FIRST,i.user_id,i.provider LIMIT 4",
+    ).fetch_all(&s.pool).await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (user, provider) in due {
+        let s = s.clone();
+        tasks.spawn(async move {
+            let (token, team) = provider_credentials(&s, user, &provider).await?;
+            let job = begin_sync(&s, user, &provider).await?;
+            let result = if provider == "github" {
+                bounded_sync(sync_github_inner(&s, user, &token)).await
+            } else {
+                bounded_sync(sync_vercel_inner(&s, user, &token, team.as_deref())).await
+            };
+            finish_sync(&s, job, &result).await?;
+            Ok::<_, ApiError>(
+                json!({"provider":provider,"status":if result.is_ok(){"succeeded"}else{"failed"}}),
+            )
+        });
+    }
     let mut reports = Vec::new();
-    for user in users {
-        if let Ok((token, _)) = provider_credentials(&s, user, "github").await
-            && begin_sync(&s, user, "github").await.is_ok()
-        {
-            let result = sync_github_inner(&s, user, &token).await;
-            finish_sync(&s, user, "github", &result).await;
-            reports.push(json!({"user_id":user,"provider":"github","status":if result.is_ok(){"succeeded"}else{"failed"}}));
-        }
-        if let Ok((token, team_id)) = provider_credentials(&s, user, "vercel").await
-            && begin_sync(&s, user, "vercel").await.is_ok()
-        {
-            let result = sync_vercel_inner(&s, user, &token, team_id.as_deref()).await;
-            finish_sync(&s, user, "vercel", &result).await;
-            reports.push(json!({"user_id":user,"provider":"vercel","status":if result.is_ok(){"succeeded"}else{"failed"}}));
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(report)) => reports.push(report),
+            _ => reports.push(json!({"status":"failed"})),
         }
     }
     Ok(Json(json!({"data":{"jobs":reports}})))
@@ -1500,6 +1792,64 @@ async fn cron_sync(
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL and backend environment variables"]
+    async fn sync_leases_and_continuation() {
+        let s = AppState::connect(Config::from_env().unwrap())
+            .await
+            .unwrap();
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users(id) VALUES($1)")
+            .bind(user)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO integration_settings(user_id,provider,status,access_token_ciphertext)
+                     VALUES($1,'github','configured',$2)",
+        )
+        .bind(user)
+        .bind(encrypt_token(&s, b"test-only-credential").unwrap())
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let first = begin_sync(&s, user, "github").await.unwrap();
+        assert!(matches!(
+            begin_sync(&s, user, "github").await,
+            Err(ApiError::SyncInProgress)
+        ));
+        finish_sync(
+            &s,
+            first,
+            &Ok(SyncReport {
+                provider: "github",
+                imported: 8,
+                updated: 0,
+                activities: 0,
+                has_more: true,
+                next_cursor: Some(2),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync_cursor(&s, user, "github").await.unwrap(), Some(2));
+        let second = begin_sync(&s, user, "github").await.unwrap();
+        finish_sync(&s, second, &Err(ApiError::SyncTimeout))
+            .await
+            .unwrap();
+        assert_eq!(sync_cursor(&s, user, "github").await.unwrap(), Some(2));
+        let (status, last_sync) = sqlx::query_as::<_, (String, Option<DateTime<Utc>>)>(
+            "SELECT status,last_sync_at FROM integration_settings WHERE user_id=$1 AND provider='github'",
+        ).bind(user).fetch_one(&s.pool).await.unwrap();
+        assert_eq!(status, "failed");
+        assert!(last_sync.is_some());
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn external_provider_urls_reject_non_https_and_foreign_hosts() {

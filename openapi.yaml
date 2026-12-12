@@ -2,7 +2,12 @@ openapi: 3.1.0
 info:
   title: DevHub API
   version: 1.0.0
-  description: PostgreSQL-backed personal developer command center API.
+  description: |
+    JSON success responses use {"data": ...}. Paginated responses include
+    meta.limit, meta.offset, and sometimes meta.total. Application errors use
+    {"error":{"code":"...","message":"..."}}. Internal IDs are UUIDs and timestamps
+    are RFC 3339. Project classifications are VERY_ACTIVE, ACTIVE, IDLE, DORMANT.
+    Deployment states are READY, BUILDING, ERROR, CANCELED, QUEUED, INITIALIZING, UNKNOWN.
 servers:
   - url: https://{host}
     variables:
@@ -18,6 +23,30 @@ paths:
       summary: Health check
       responses:
         '200': { description: Healthy }
+  /api/v1/auth/github:
+    get:
+      security: []
+      summary: Start GitHub OAuth with state and PKCE
+      responses:
+        '303': { description: Redirect to GitHub and set the flow cookie }
+        '503': { description: GitHub OAuth settings missing or invalid }
+  /api/v1/auth/github/callback:
+    get:
+      security: []
+      summary: Exchange the GitHub code and establish a browser session
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '303': { description: Redirect to settings with a session or to sign-in with an error }
+  /api/v1/auth/logout:
+    post:
+      security:
+        - sessionCookie: []
+      summary: End the browser session with a same-origin request
+      responses:
+        '204': { description: Session cookie cleared }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/me:
     get:
       summary: Current user
@@ -146,6 +175,7 @@ paths:
     get:
       summary: Global activity
       parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [commit, pull_request, issue, deployment, snippet, note] } }
         - { $ref: '#/components/parameters/Limit' }
         - { $ref: '#/components/parameters/Offset' }
       responses:
@@ -159,6 +189,7 @@ paths:
     get:
       summary: Search and filter snippets
       parameters:
+        - { name: language, in: query, schema: { type: string } }
         - { $ref: '#/components/parameters/Limit' }
         - { $ref: '#/components/parameters/Offset' }
         - { name: q, in: query, schema: { type: string } }
@@ -196,6 +227,23 @@ paths:
       summary: Delete snippet and its versions
       responses:
         '204': { description: Deleted }
+  /api/v1/snippets/{id}/flags:
+    patch:
+      summary: Update favorite or pinned without creating a content version
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                favorite: { type: boolean }
+                pinned: { type: boolean }
+      responses:
+        '204': { description: Flags saved }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/snippets/{id}/versions:
     get:
       summary: Snippet version history
@@ -220,6 +268,7 @@ paths:
     get:
       summary: List deployments
       parameters:
+        - { name: attention, in: query, schema: { type: boolean }, description: Limit to current failed deployments }
         - { $ref: '#/components/parameters/Limit' }
         - { $ref: '#/components/parameters/Offset' }
         - { name: project_id, in: query, schema: { type: string, format: uuid } }
@@ -239,6 +288,14 @@ paths:
       summary: Integration status (never includes secrets)
       responses:
         '200': { description: Configured state and last synchronization }
+  /api/v1/integrations/vercel/projects:
+    get:
+      summary: List owned Vercel projects available for mapping
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Provider project IDs, names, and nullable DevHub project IDs }
   /api/v1/integrations/{provider}:
     parameters:
       - name: provider
@@ -267,14 +324,18 @@ paths:
     post:
       summary: Manually synchronize GitHub
       responses:
-        '200': { description: Sync counts }
+        '200': { description: Batch sync counts and has_more continuation flag }
+        '409': { description: Synchronization already running }
         '503': { description: Integration not configured }
+        '504': { description: Synchronization timed out }
   /api/v1/sync/vercel:
     post:
       summary: Manually synchronize Vercel
       responses:
-        '200': { description: Sync counts }
+        '200': { description: Batch sync counts and has_more continuation flag }
+        '409': { description: Synchronization already running }
         '503': { description: Integration not configured }
+        '504': { description: Synchronization timed out }
   /api/v1/sync:
     get:
       security: [{ cronSecret: [] }]

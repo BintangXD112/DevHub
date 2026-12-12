@@ -1,7 +1,47 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { createHighlighter, type Highlighter } from "shiki";
-let highlighterPromise: Promise<Highlighter> | undefined;
-const aliases: Record<string,string>={typescript:"ts",javascript:"js",golang:"go",shell:"bash",powershell:"powershell",dockerfile:"docker",luau:"lua",text:"txt",plain:"txt"};
-export function CodeBlock({ code, language }: { code: string; language: string }) { const [html,setHtml]=useState(""); const lang=aliases[language.toLowerCase()]??language.toLowerCase(); useEffect(()=>{let active=true;const supported=["ts","js","go","rust","php","python","sql","bash","powershell","docker","yaml","json","lua","txt","html","css"];const safeLang=supported.includes(lang)?lang:"txt";highlighterPromise??=createHighlighter({themes:["github-dark-default"],langs:supported});void highlighterPromise.then(h=>{if(active)setHtml(h.codeToHtml(code,{lang:safeLang,theme:"github-dark-default"}));}).catch(()=>{if(active)setHtml("");});return()=>{active=false};},[code,lang]);return <div className="max-h-[65vh] overflow-auto text-xs leading-5 [&_pre]:min-w-max [&_pre]:p-4 [&_code]:font-mono">{html?<div dangerouslySetInnerHTML={{__html:html}}/>:<pre className="min-w-max p-4"><code>{code}</code></pre>}</div>; }
+import type { BundledLanguage, TokensResult } from "shiki";
+
+const aliases: Record<string, string> = {
+  typescript: "ts",
+  javascript: "js",
+  golang: "go",
+  shell: "bash",
+  dockerfile: "docker",
+};
+const languages = new Set([
+  "ts", "js", "go", "rust", "php", "python", "sql", "bash", "powershell",
+  "docker", "yaml", "json", "lua", "luau", "html", "css",
+]);
+
+export function CodeBlock({ code, language }: { code: string; language: string }) {
+  const [highlighted, setHighlighted] = useState<{
+    code: string;
+    language: string;
+    lines: TokensResult["tokens"];
+  }>();
+  const normalized = language.toLowerCase();
+  const lang = aliases[normalized] ?? normalized;
+
+  useEffect(() => {
+    if (!languages.has(lang) || code.length > 50_000) return;
+    let current = true;
+    void import("shiki")
+      .then(({ codeToTokens }) => codeToTokens(code, { lang: lang as BundledLanguage, theme: "github-dark-default" }))
+      .then(({ tokens }) => { if (current) setHighlighted({ code, language: lang, lines: tokens }); })
+      .catch(() => { /* The source remains readable as plain text. */ });
+    return () => { current = false; };
+  }, [code, lang]);
+
+  const lines = highlighted?.code === code && highlighted.language === lang
+    ? highlighted.lines : undefined;
+  return <div className="max-h-[65vh] overflow-auto text-xs leading-5">
+    <pre className="min-w-max p-4"><code className="font-mono">
+      {lines ? lines.map((line, row) => <span key={row}>
+        {row > 0 && "\n"}
+        {line.map((token, column) => <span key={column} style={{ color: token.color }}>{token.content}</span>)}
+      </span>) : code}
+    </code></pre>
+  </div>;
+}

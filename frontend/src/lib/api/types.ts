@@ -1,8 +1,8 @@
 export type ActivityKind = "commit" | "push" | "pull_request" | "issue" | "deployment" | "note" | "snippet";
 export type ActivityClass = "very_active" | "active" | "idle" | "dormant";
-export type DeploymentState = "ready" | "building" | "error" | "canceled" | "queued" | "unknown";
+export type DeploymentState = "ready" | "building" | "error" | "canceled" | "queued" | "initializing" | "unknown";
 
-export interface User { id: string; name: string; email: string; avatar_url?: string | null; }
+export interface User { id: string; name: string | null; email: string | null; avatar_url?: string | null; }
 export interface Project {
   id: string; name: string; full_name: string; description?: string | null; language?: string | null;
   visibility?: "public" | "private"; html_url?: string | null; default_branch?: string | null;

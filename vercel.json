@@ -8,7 +8,7 @@
     { "path": "/api/v1/sync", "schedule": "0 * * * *" }
   ],
   "rewrites": [
-    { "source": "/api/v1/(.*)", "destination": "/api/index?route=$1" },
+    { "source": "/api/v1/:route*", "destination": "/api/index?route=:route*" },
     { "source": "/api/health", "destination": "/api/index?route=health" }
   ]
 }

@@ -15,6 +15,10 @@ pub enum ApiError {
     Validation(String),
     #[error("integration is not configured: {0}")]
     NotConfigured(&'static str),
+    #[error("synchronization already running")]
+    SyncInProgress,
+    #[error("synchronization timed out")]
+    SyncTimeout,
     #[error("provider request failed: {0}")]
     Provider(String),
     #[error("internal server error")]
@@ -44,6 +48,8 @@ impl IntoResponse for ApiError {
                 "integration_not_configured",
             ),
             Self::Provider(_) => (StatusCode::BAD_GATEWAY, "provider_error"),
+            Self::SyncInProgress => (StatusCode::CONFLICT, "sync_in_progress"),
+            Self::SyncTimeout => (StatusCode::GATEWAY_TIMEOUT, "sync_timeout"),
             Self::Internal(_) | Self::Other(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
@@ -55,6 +61,8 @@ impl IntoResponse for ApiError {
             Self::Validation(s) => s.clone(),
             Self::NotConfigured(name) => format!("{name} is not configured"),
             Self::Provider(_) => "The external provider request failed".into(),
+            Self::SyncInProgress => "Synchronization is already running".into(),
+            Self::SyncTimeout => "Synchronization timed out. Cached data is still available".into(),
             Self::Internal(_) | Self::Other(_) => "An internal error occurred".into(),
         };
         (
