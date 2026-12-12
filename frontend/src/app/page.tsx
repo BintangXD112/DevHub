@@ -1,30 +1,136 @@
 "use client";
 
+import { Activity, ArrowRight, ArrowUpRight, CircleAlert, CodeXml, FolderGit2, Github, Rocket } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import { Activity, ArrowRight, Boxes, Code2, ExternalLink, GitCommitHorizontal, GitPullRequest, Github, Rocket, Sparkles } from "lucide-react";
-import { api, ApiClientError } from "@/lib/api/client";
-import type { Activity as ActivityItem, DashboardSummary, Deployment, Project, Snippet } from "@/lib/api/types";
+import { api } from "@/lib/api/client";
 import { timeAgo } from "@/lib/utils";
-import { Button, EmptyState, ErrorState, Panel, PanelHeading, Skeleton } from "@/components/ui";
-import { NeedsAttention } from "@/components/needs-attention";
+import { useResource } from "@/lib/use-resource";
+import { DeploymentStatus, EventIcon, eventLabel, ProjectStatus } from "@/components/workspace-status";
+import { EmptyState, ErrorState, LinkButton, Panel, PanelHeading, SectionLink, Skeleton } from "@/components/ui";
 
-type State<T> = { data: T | null; error: string; loading: boolean };
-function useLoad<T>(load: () => Promise<T>) { const [state, setState] = useState<State<T>>({ data: null, error: "", loading: true }); const refresh = useCallback(async () => { setState(s => ({ ...s, loading: true, error: "" })); try { setState({ data: await load(), error: "", loading: false }); } catch (e) { setState(s => ({ ...s, error: e instanceof ApiClientError ? e.message : "Something went wrong while loading this section.", loading: false })); } }, [load]); useEffect(() => { void refresh(); }, [refresh]); return { ...state, refresh }; }
-function Metric({ label, value, detail, icon: Icon, loading }: { label: string; value?: number; detail: string; icon: typeof Boxes; loading: boolean }) { return <Panel className="p-4"><div className="flex items-center justify-between"><span className="text-xs text-muted">{label}</span><Icon className="text-faint" size={16}/></div>{loading ? <Skeleton className="mt-4 h-8 w-16"/> : <div className="mt-3 text-[26px] font-semibold leading-none tracking-tight">{value ?? "—"}</div>}<p className="mt-2 text-[11px] text-faint">{detail}</p></Panel>; }
-function PageTitle() { return <div className="mb-7 flex flex-wrap items-end justify-between gap-3"><div><p className="mb-1.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-[.16em] text-blue-300"><span className="size-1.5 rounded-full bg-blue-400"/>Personal workspace</p><h1 className="text-2xl font-semibold tracking-tight">Overview</h1><p className="mt-1.5 text-sm text-muted">A clear view of your development work.</p></div><Button onClick={() => window.dispatchEvent(new Event("devhub:search"))} className="hidden sm:inline-flex"><Activity size={14}/> Quick search</Button></div>; }
-function EventGlyph({ kind }: { kind: ActivityItem["kind"] }) { const Icon = kind === "commit" || kind === "push" ? GitCommitHorizontal : kind === "pull_request" || kind === "issue" ? GitPullRequest : kind === "deployment" ? Rocket : kind === "snippet" ? Code2 : Activity; return <span className="grid size-7 shrink-0 place-items-center rounded-md border border-border bg-elevated text-muted"><Icon size={14}/></span>; }
+const loadProjects = () => api.projects({ limit: 5, sort: "updated_at" });
+const loadActivity = () => api.activity({ limit: 5 });
+const loadDeployments = () => api.deployments({ limit: 4 });
+const loadFailedDeployments = () => api.deployments({ limit: 5, attention: "true" });
+const loadSnippets = () => api.snippets({ limit: 4 });
 
 export default function DashboardPage() {
-  const loadSummary = useCallback(() => api.dashboard(), []); const loadProjects = useCallback(() => api.projects({ limit: 5, sort: "updated_at" }), []); const loadRecentProjects = useCallback(() => api.projects({ limit: 5, sort: "updated_at" }), []); const loadActivity = useCallback(() => api.activity({ limit: 6 }), []); const loadDeployments = useCallback(() => api.deployments({ limit: 5 }), []); const loadAttention = useCallback(() => api.deployments({ limit: 5, attention: "true" }), []); const loadSnippets = useCallback(() => api.snippets({ limit: 3, sort: "recent" }), []);
-  const summary = useLoad<DashboardSummary>(loadSummary), projects = useLoad<{ items: Project[] }>(loadProjects), recentProjects = useLoad<{ items: Project[] }>(loadRecentProjects), activity = useLoad<{ items: ActivityItem[] }>(loadActivity), deployments = useLoad<{ items: Deployment[] }>(loadDeployments), snippets = useLoad<{ items: Snippet[] }>(loadSnippets);
-  const attention = useLoad<{ items: Deployment[] }>(loadAttention);
-  const needsSetup = [summary.error, projects.error].some(x => x.includes("not configured"));
-  return <><PageTitle/>{needsSetup && <div className="mb-6 flex items-start gap-3 rounded-lg border border-blue-400/15 bg-blue-400/[.045] p-4"><Github size={18} className="mt-0.5 shrink-0 text-blue-300"/><div className="min-w-0 flex-1"><p className="text-sm font-medium">Connect your workspace</p><p className="mt-1 text-xs leading-5 text-muted">Add the Rust API URL and connect GitHub to start tracking repositories, activity, and deployments. DevHub won’t show sample production data.</p></div><Link href="/settings"><Button size="sm">Open settings<ArrowRight size={13}/></Button></Link></div>}
-  <div className="grid grid-cols-2 gap-3 lg:grid-cols-4"><Metric label="Projects" value={summary.data?.projects} detail="Tracked repositories" icon={Boxes} loading={summary.loading}/><Metric label="Activity (7 days)" value={summary.data?.activity_last_7_days} detail="Events in the last week" icon={Activity} loading={summary.loading}/><Metric label="Failed deployments" value={summary.data?.failed_deployments} detail="Current failed builds" icon={Rocket} loading={summary.loading}/><Metric label="Snippets" value={summary.data?.snippets} detail="Saved for reuse" icon={Code2} loading={summary.loading}/></div>
-  <div className="mt-5 grid gap-5 xl:grid-cols-2"><Panel className="min-w-0"><PanelHeading title="Recently updated projects" detail="Latest repository activity" action={<Link href="/projects" className="text-xs text-muted hover:text-foreground">All projects <ArrowRight className="ml-1 inline" size={13}/></Link>}/>{recentProjects.error?<div className="p-4"><ErrorState message={recentProjects.error} retry={recentProjects.refresh}/></div>:recentProjects.loading?<div className="space-y-3 p-4"><Skeleton className="h-8"/><Skeleton className="h-8"/></div>:recentProjects.data?.items.length?<div className="divide-y divide-border">{recentProjects.data.items.map(project=><Link key={project.id} href={`/projects/${encodeURIComponent(project.id)}`} className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-elevated/50"><span className="truncate text-xs font-medium">{project.name}</span><span className="shrink-0 text-[10px] text-faint">{timeAgo(project.last_activity_at)}</span></Link>)}</div>:<EmptyState icon={<Boxes size={20}/>} title="No updated projects" description="Recent repository activity will appear here once GitHub is connected."/>}</Panel><Panel className="min-w-0"><PanelHeading title="Recent deployments" detail="Build and production status" action={<Link href="/activity" className="text-xs text-muted hover:text-foreground">Activity <ArrowRight className="ml-1 inline" size={13}/></Link>}/>{deployments.error?<div className="p-4"><ErrorState message={deployments.error} retry={deployments.refresh}/></div>:deployments.loading?<div className="space-y-3 p-4"><Skeleton className="h-8"/><Skeleton className="h-8"/></div>:deployments.data?.items.length?<div className="divide-y divide-border">{deployments.data.items.map(item=><div key={item.id} className="flex items-center gap-3 px-4 py-3"><span className={`size-2 shrink-0 rounded-full ${item.state==="ready"?"bg-emerald-400":item.state==="error"?"bg-red-400":item.state==="building"||item.state==="queued"?"bg-amber-400":"bg-zinc-500"}`}/><span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium">{item.project?.name??"Deployment"}<span className="ml-2 font-normal uppercase text-faint">{item.state}</span></span><span className="mt-1 block truncate text-[10px] text-faint">{item.environment??"Environment unknown"}{item.branch?` · ${item.branch}`:""} · {timeAgo(item.created_at)}</span></span>{item.url?.startsWith("https://")&&<a href={item.url} target="_blank" rel="noopener noreferrer" aria-label="Open deployment" className="text-faint hover:text-foreground"><ExternalLink size={13}/></a>}</div>)}</div>:<EmptyState icon={<Rocket size={20}/>} title="No deployments found" description="Connect Vercel to monitor previews and production builds."/>}</Panel></div>
-  <div className="mt-5 grid gap-5 xl:grid-cols-[1.35fr_.9fr]"><Panel className="min-w-0"><PanelHeading title="Recent activity" detail="Latest changes across your workspace" action={<Link href="/activity" className="text-xs text-muted hover:text-foreground">View all <ArrowRight className="ml-1 inline" size={13}/></Link>}/>{activity.error ? <div className="p-4"><ErrorState message={activity.error} retry={activity.refresh}/></div> : activity.loading ? <div className="space-y-4 p-4">{[0,1,2].map(x=><div key={x} className="flex gap-3"><Skeleton className="size-7"/><div className="flex-1"><Skeleton className="h-3 w-2/3"/><Skeleton className="mt-2 h-3 w-1/3"/></div></div>)}</div> : activity.data?.items.length ? <div className="divide-y divide-border">{activity.data.items.map(item=><div key={item.id} className="flex items-start gap-3 px-4 py-3.5"><EventGlyph kind={item.kind}/><div className="min-w-0 flex-1"><p className="truncate text-[13px] font-medium">{item.title}</p><p className="mt-1 truncate text-xs text-muted">{item.project?.name ?? "Workspace"}{item.summary ? ` · ${item.summary}` : ""}</p></div><time className="shrink-0 pt-0.5 text-[11px] text-faint">{timeAgo(item.occurred_at)}</time></div>)}</div> : <EmptyState icon={<Activity size={22}/>} title="Nothing happening yet" description="Your GitHub events, notes, and deployment activity will show up here once your workspace is connected." action={<Link href="/settings"><Button size="sm">Connect GitHub</Button></Link>}/>}</Panel>
-  <Panel className="min-w-0"><PanelHeading title="Recently active projects" detail="Ordered by repository update" action={<Link href="/projects" className="text-xs text-muted hover:text-foreground">All projects <ArrowRight className="ml-1 inline" size={13}/></Link>}/>{projects.error ? <div className="p-4"><ErrorState message={projects.error} retry={projects.refresh}/></div> : projects.loading ? <div className="space-y-4 p-4">{[0,1,2].map(x=><div key={x}><Skeleton className="h-3 w-2/3"/><Skeleton className="mt-2 h-2 w-full"/></div>)}</div> : projects.data?.items.length ? <div className="divide-y divide-border">{projects.data.items.map(project=><Link href={`/projects/${encodeURIComponent(project.id)}`} key={project.id} className="block px-4 py-3.5 hover:bg-elevated/50"><div className="flex justify-between gap-3"><span className="truncate text-[13px] font-medium">{project.name}</span><span className="text-[11px] text-faint">{project.activity_score ?? "—"}</span></div><div className="mt-2 flex items-center justify-between text-[11px] text-muted"><span>{project.language ?? "Language not detected"}</span><span>{timeAgo(project.last_activity_at)}</span></div></Link>)}</div> : <EmptyState icon={<Boxes size={22}/>} title="No projects to rank" description="Import repositories from GitHub to see what you have been working on." action={<Link href="/settings"><Button size="sm">Connect GitHub</Button></Link>}/>}</Panel>
-  <NeedsAttention items={attention.data?.items??[]} loading={attention.loading} error={attention.error} retry={attention.refresh}/>
-  <Panel className="min-w-0"><PanelHeading title="Saved snippets" detail="Recently updated" action={<Link href="/snippets" className="text-xs text-muted hover:text-foreground">Browse <ArrowRight className="ml-1 inline" size={13}/></Link>}/>{snippets.error ? <div className="p-4"><ErrorState message={snippets.error} retry={snippets.refresh}/></div> : snippets.loading ? <div className="space-y-4 p-4">{[0,1].map(x=><div key={x}><Skeleton className="h-3 w-1/2"/><Skeleton className="mt-2 h-3 w-2/3"/></div>)}</div> : snippets.data?.items.length ? <div className="divide-y divide-border">{snippets.data.items.map(s=><Link href={`/snippets?open=${encodeURIComponent(s.id)}`} key={s.id} className="flex items-center gap-3 px-4 py-3.5 hover:bg-elevated/50"><Code2 size={16} className="shrink-0 text-muted"/><span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium">{s.title}</span><span className="mt-1 block truncate font-mono text-[11px] text-faint">{s.language}{s.project ? ` · ${s.project.name}` : ""}</span></span><span className="text-[11px] text-faint">{timeAgo(s.updated_at)}</span></Link>)}</div> : <EmptyState icon={<Code2 size={22}/>} title="Your snippet shelf is empty" description="Save commands, patterns, and code you reach for often." action={<Link href="/snippets"><Button size="sm">Create a snippet</Button></Link>}/>}</Panel></div><p className="mt-6 flex items-center gap-1.5 text-[10px] text-faint"><Sparkles size={12}/> Data shown here comes from connected integrations.</p></>;
+  const summary = useResource(api.dashboard, "Couldn’t load workspace totals.");
+  const projects = useResource(loadProjects, "Couldn’t load projects.");
+  const activity = useResource(loadActivity, "Couldn’t load recent activity.");
+  const deployments = useResource(loadDeployments, "Couldn’t load deployments.");
+  const snippets = useResource(loadSnippets, "Couldn’t load snippets.");
+  const setup = summary.data?.projects === 0;
+  const metrics = [
+    { icon: FolderGit2, label: "Tracked projects", value: summary.data?.projects, href: "/projects", color: "bg-[#eeebff] text-[#5142bf]" },
+    { icon: Activity, label: "Events in 7 days", value: summary.data?.activity_last_7_days, href: "/activity", color: "bg-[#e5f4fa] text-[#226681]" },
+    { icon: Rocket, label: "Failed deployments", value: summary.data?.failed_deployments, href: summary.data?.failed_deployments ? "/#needs-attention" : "/activity?kind=deployment", color: "bg-[#fbeaf0] text-[#a32550]" },
+    { icon: CodeXml, label: "Saved snippets", value: summary.data?.snippets, href: "/snippets", color: "bg-[#f6ebff] text-[#7e378d]" },
+  ];
+
+  return <>
+    <section className="workspace-hero relative flex min-h-[215px] flex-col justify-center overflow-hidden rounded-[22px] px-5 py-8 text-white sm:px-9 lg:min-h-[234px]">
+      <span className="orbital-art" aria-hidden="true" />
+      <h1 className="max-w-lg text-[clamp(2.25rem,6vw,3.45rem)] leading-[1.02] font-bold tracking-[-.055em]">Workspace overview</h1>
+      <p className="mt-3 max-w-[41ch] text-[15px] leading-relaxed text-[#dfdbf3] sm:text-base">
+        {setup ? "Import your GitHub repositories to start tracking your work." : "Track repository activity, check deployments, and pick up where you left off."}
+      </p>
+      <div className="mt-5">
+        <LinkButton href={setup ? "/settings#github" : "/projects"} variant="primary" className="bg-[#c7baff] text-[#251856] hover:bg-[#dfd6ff]">
+          {setup ? <Github size={17} aria-hidden="true" /> : <FolderGit2 size={17} aria-hidden="true" />}
+          {setup ? "Import repositories" : "View projects"} <ArrowRight size={15} aria-hidden="true" />
+        </LinkButton>
+      </div>
+    </section>
+    {summary.error ? <div className="mt-4"><ErrorState message={summary.error} retry={summary.refresh} /></div> :
+      <div className="my-5 grid grid-cols-2 gap-3 xl:grid-cols-4 xl:gap-4">
+        {metrics.map(({ icon: Icon, label, value, href, color }) => <Link key={label} href={href}
+          className="group min-w-0 rounded-2xl border border-border bg-surface px-3.5 py-3.5 transition-colors hover:border-[#b6adef] sm:px-5 sm:py-4">
+          <div className="mb-3 flex items-start justify-between gap-2">
+            <span className={`grid size-9 place-items-center rounded-xl ${color}`}><Icon size={18} aria-hidden="true" /></span>
+            <ArrowUpRight size={15} aria-hidden="true" className="text-faint group-hover:text-accent" />
+          </div>
+          {summary.loading ? <Skeleton className="h-8 w-12" /> : <p className="text-[1.85rem] leading-8 font-bold tracking-tight tabular-nums">{value?.toLocaleString() ?? "—"}</p>}
+          <p className="mt-1 text-[13px] font-medium text-muted">{label}</p>
+        </Link>)}
+      </div>}
+    {Boolean(summary.data?.failed_deployments) && <DeploymentAttention />}
+    <div className="mt-5 grid items-start gap-4 lg:grid-cols-[minmax(0,1.52fr)_minmax(0,1fr)]">
+      <Panel>
+        <PanelHeading title="Recent projects" action={<SectionLink href="/projects">All projects</SectionLink>} />
+        {projects.error ? <div className="p-4"><ErrorState message={projects.error} retry={projects.refresh} /></div>
+          : projects.loading ? <LoadingRows />
+          : projects.data?.items.length ? <ul className="divide-y divide-border">
+            {projects.data.items.map(project => <li key={project.id}><Link href={`/projects/${encodeURIComponent(project.id)}`} className="flex min-h-[66px] items-center gap-3 px-4 py-2.5 hover:bg-canvas sm:px-5">
+              <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-elevated text-[#554897]"><FolderGit2 size={17} aria-hidden="true" /></span>
+              <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{project.name}</span><span className="mt-0.5 block truncate text-xs text-faint">{project.full_name}</span></span>
+              <ProjectStatus value={project.activity_class} />
+              <span className="hidden w-[5.5rem] shrink-0 text-right text-xs text-faint xl:block">{timeAgo(project.last_activity_at)}</span>
+              <ArrowUpRight size={15} className="shrink-0 text-faint" aria-hidden="true" />
+            </Link></li>)}
+          </ul> : <EmptyState icon={<FolderGit2 size={22} />} title="No repositories yet" description="Import your GitHub repositories to track changes in this workspace." action={<LinkButton href="/settings#github" size="sm" variant="primary">Import from GitHub</LinkButton>} />}
+      </Panel>
+      <Panel>
+        <PanelHeading title="Recent activity" action={<SectionLink href="/activity">View timeline</SectionLink>} />
+        {activity.error ? <div className="p-4"><ErrorState message={activity.error} retry={activity.refresh} /></div>
+          : activity.loading ? <LoadingRows />
+          : activity.data?.items.length ? <ul className="divide-y divide-border">
+            {activity.data.items.map(item => <li key={item.id} className="flex min-h-[66px] items-start gap-3 px-4 py-3 sm:px-5">
+              <EventIcon kind={item.kind} />
+              <div className="min-w-0 flex-1"><p className="line-clamp-2 text-sm leading-snug font-semibold [overflow-wrap:anywhere]">{item.title}</p>
+                <p className="mt-1 truncate text-xs text-faint">{item.project?.name || eventLabel(item.kind)} · {timeAgo(item.occurred_at)}</p></div>
+            </li>)}
+          </ul> : <EmptyState icon={<Activity size={22} />} title="No activity yet" description="Repository changes and workspace updates will appear here." />}
+      </Panel>
+      <Panel>
+        <PanelHeading title="Deployments" action={<SectionLink href="/activity?kind=deployment&view=deployments">Deployment history</SectionLink>} />
+        {deployments.error ? <div className="p-4"><ErrorState message={deployments.error} retry={deployments.refresh} /></div>
+          : deployments.loading ? <LoadingRows />
+          : deployments.data?.items.length ? <ul className="divide-y divide-border">
+            {deployments.data.items.map(item => <li key={item.id} className="flex min-h-14 items-center gap-3 px-4 py-3 sm:px-5">
+              <div className="min-w-0 flex-1">
+                {item.project ? <Link className="block truncate text-sm font-semibold hover:text-accent" href={`/projects/${item.project.id}?tab=deployments`}>{item.project.name}</Link> : <p className="text-sm font-semibold">{item.project_name || "Deployment"}</p>}
+                <p className="mt-0.5 truncate text-xs text-faint">{[item.environment, item.branch, timeAgo(item.created_at)].filter(Boolean).join(" · ")}</p>
+              </div>
+              <DeploymentStatus value={item.state} />
+              {item.url?.startsWith("https://") && <a href={item.url} aria-label="Open deployment" target="_blank" rel="noreferrer" className="rounded p-1 text-faint hover:text-accent"><ArrowUpRight size={16} /></a>}
+            </li>)}
+          </ul> : <EmptyState icon={<Rocket size={22} />} title="No deployments yet" description="Connect Vercel and sync builds to see deployment results." action={<LinkButton href="/settings#vercel" size="sm">Set up Vercel</LinkButton>} />}
+      </Panel>
+      <Panel>
+        <PanelHeading title="Saved snippets" action={<SectionLink href="/snippets">Browse library</SectionLink>} />
+        {snippets.error ? <div className="p-4"><ErrorState message={snippets.error} retry={snippets.refresh} /></div>
+          : snippets.loading ? <LoadingRows />
+          : snippets.data?.items.length ? <ul className="divide-y divide-border">
+            {snippets.data.items.map(snippet => <li key={snippet.id}><Link href={`/snippets?open=${encodeURIComponent(snippet.id)}`} className="flex min-h-14 items-center gap-3 px-4 py-3 hover:bg-canvas sm:px-5">
+              <EventIcon kind="snippet" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{snippet.title}</span><span className="mt-0.5 block truncate text-xs text-faint">{snippet.language}</span></span><ArrowUpRight size={15} aria-hidden="true" className="text-faint" />
+            </Link></li>)}
+          </ul> : <EmptyState icon={<CodeXml size={22} />} title="No snippets yet" description="Save reusable code for your next project." action={<LinkButton href="/snippets?new=1" size="sm">New snippet</LinkButton>} />}
+      </Panel>
+    </div>
+  </>;
+}
+
+function DeploymentAttention() {
+  const failures = useResource(loadFailedDeployments, "Couldn’t load failed deployments.");
+  return <Panel id="needs-attention" className="scroll-mt-20 border-rose-200">
+    <PanelHeading title="Needs attention" action={<CircleAlert size={20} className="text-rose-700" aria-hidden="true" />} />
+    {failures.error ? <div className="p-4"><ErrorState message={failures.error} retry={failures.refresh} /></div> :
+      failures.loading ? <LoadingRows /> :
+      <ul className="divide-y divide-border">
+        {failures.data?.items.map(item => <li key={item.id} className="flex items-center gap-3 px-4 py-3 sm:px-5">
+          <div className="min-w-0 flex-1">
+            {item.project ? <Link className="block truncate text-sm font-semibold hover:text-accent" href={`/projects/${item.project.id}?tab=deployments`}>{item.project.name}</Link> :
+              <p className="text-sm font-semibold">{item.project_name || "Deployment"}</p>}
+            <p className="mt-0.5 truncate text-xs text-muted">{[item.environment, item.branch, timeAgo(item.created_at)].filter(Boolean).join(" · ")}</p>
+          </div>
+          <DeploymentStatus value={item.state} />
+          {item.url?.startsWith("https://") && <a href={item.url} target="_blank" rel="noreferrer" aria-label="Open failed deployment" className="rounded p-1 text-muted hover:text-accent"><ArrowUpRight size={16} /></a>}
+        </li>)}
+      </ul>}
+  </Panel>;
+}
+
+function LoadingRows() {
+  return <div role="status" className="space-y-3 p-5"><span className="sr-only">Loading data</span>{[1, 2, 3].map(row => <Skeleton className="h-10" key={row} />)}</div>;
 }

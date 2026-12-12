@@ -1,62 +1,122 @@
 "use client";
 
+import { Activity as ActivityIcon, ArrowUpRight, Rocket } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity as ActivityIcon, ArrowUpRight, Code2, GitCommitHorizontal, GitPullRequest, MessageSquareText, Rocket } from "lucide-react";
-import { api, ApiClientError } from "@/lib/api/client";
-import type { Activity } from "@/lib/api/types";
-import { timeAgo } from "@/lib/utils";
-import { Button, EmptyState, ErrorState, Panel, Skeleton } from "@/components/ui";
+import { usePathname, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useState } from "react";
 import { PageHeading } from "@/components/page-heading";
+import { Button, EmptyState, ErrorState, LoadingState, MoreRows, Panel, PanelHeading } from "@/components/ui";
+import { DeploymentStatus, EventIcon, eventLabel } from "@/components/workspace-status";
+import { api } from "@/lib/api/client";
+import type { Activity, ActivityKind } from "@/lib/api/types";
+import { usePagedResource } from "@/lib/use-paged-resource";
+import { useResource } from "@/lib/use-resource";
+import { cn, shortDate } from "@/lib/utils";
 
-const kindIcon = (kind: Activity["kind"]) => {
-  if (kind === "commit" || kind === "push") return GitCommitHorizontal;
-  if (kind === "pull_request" || kind === "issue") return GitPullRequest;
-  if (kind === "deployment") return Rocket;
-  if (kind === "snippet") return Code2;
-  if (kind === "note") return MessageSquareText;
-  return ActivityIcon;
-};
+const filters: { name: string; kind: ActivityKind | "" }[] = [
+  { name: "All activity", kind: "" }, { name: "Commits", kind: "commit" }, { name: "Pull requests", kind: "pull_request" },
+  { name: "Issues", kind: "issue" }, { name: "Deployments", kind: "deployment" }, { name: "Notes", kind: "note" }, { name: "Snippets", kind: "snippet" },
+];
 
 export default function ActivityPage() {
-  const [items, setItems] = useState<Activity[]>([]);
-  const [next, setNext] = useState<string | null>(null);
-  const cursorRef = useRef<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [more, setMore] = useState(false);
-  const [error, setError] = useState("");
-  const [kind, setKind] = useState("all");
+  return <Suspense fallback={<LoadingState label="Loading activity" />}><ActivityContent /></Suspense>;
+}
 
-  const load = useCallback(async (reset = true) => {
-    if (reset) { setLoading(true); cursorRef.current = null; }
-    else setMore(true);
+function ActivityContent() {
+  const pathname = usePathname();
+  const params = useSearchParams();
+  const kind = filters.find(filter => filter.kind === params.get("kind"))?.kind ?? "";
+  const showDeployments = kind === "deployment" && params.get("view") === "deployments";
+  return <>
+    <PageHeading title="Activity" description="A timeline of repository changes, deployments, and updates across your workspace." />
+    <nav aria-label="Filter activity" className="mb-5 flex flex-wrap gap-2">
+      {filters.map(filter => <Link key={filter.name} href={filter.kind ? `${pathname}?kind=${filter.kind}` : pathname} scroll={false}
+        aria-current={kind === filter.kind ? "page" : undefined}
+        className={cn("inline-flex min-h-10 items-center rounded-xl border px-3 text-sm font-semibold", kind === filter.kind ? "border-[#c9c0fc] bg-[#eeeaff] text-accent" : "border-border bg-white text-muted hover:bg-elevated")}>
+        {filter.name}
+      </Link>)}
+    </nav>
+    {kind === "deployment" && <nav aria-label="Deployment views" className="mb-4 flex gap-4 text-sm">
+      <Link className={!showDeployments ? "font-semibold text-accent underline" : "text-muted hover:underline"} href="/activity?kind=deployment" aria-current={!showDeployments ? "page" : undefined}>Events</Link>
+      <Link className={showDeployments ? "font-semibold text-accent underline" : "text-muted hover:underline"} href="/activity?kind=deployment&view=deployments" aria-current={showDeployments ? "page" : undefined}>Build history</Link>
+    </nav>}
+    {showDeployments ? <DeploymentHistory /> : <Timeline key={kind} kind={kind} />}
+  </>;
+}
+
+const loadDeployments = (offset?: string) => api.deployments({ limit: 24, offset });
+
+function DeploymentHistory() {
+  const state = usePagedResource(loadDeployments, "Couldn’t load deployments.");
+  return <Panel className="max-w-5xl">
+    <PanelHeading title="Deployment history" />
+    {state.error ? <div className="p-4"><ErrorState message={state.error} retry={state.refresh} /></div> :
+      state.loading ? <LoadingState label="Loading deployments" /> :
+      state.items.length ? <ul className="divide-y divide-border">{state.items.map(item => <li key={item.id} className="flex items-center gap-3 px-4 py-3.5 sm:px-5">
+        <EventIcon kind="deployment" />
+        <div className="min-w-0 flex-1">
+          {item.project ? <Link href={`/projects/${item.project.id}?tab=deployments`} className="block truncate text-sm font-semibold hover:text-accent">{item.project.name}</Link> :
+            <p className="truncate text-sm font-semibold">{item.project_name || "Deployment"}</p>}
+          <p className="mt-0.5 truncate text-xs text-muted">{[item.environment, item.branch, shortDate(item.created_at)].filter(Boolean).join(" · ")}</p>
+        </div>
+        <DeploymentStatus value={item.state} />
+        {item.url?.startsWith("https://") && <a href={item.url} target="_blank" rel="noreferrer" aria-label="Open deployment" className="rounded p-1 text-muted hover:text-accent"><ArrowUpRight size={17} /></a>}
+      </li>)}</ul> :
+      <EmptyState icon={<Rocket size={22} />} title="No deployments yet" description="Sync Vercel from Settings to import build history." />}
+    <MoreRows {...state} label="Load more deployments" />
+  </Panel>;
+}
+
+function Timeline({ kind }: { kind: ActivityKind | "" }) {
+  const load = useCallback(() => api.activity({ type: kind || undefined, limit: 24 }), [kind]);
+  const page = useResource(load, "Couldn’t load activity.");
+  const [extra, setExtra] = useState<Activity[]>([]);
+  const [cursor, setCursor] = useState<string | null | undefined>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const next = cursor === undefined ? page.data?.next_cursor : cursor;
+  const unique = new Map<string, Activity>();
+  for (const item of [...(page.data?.items ?? []), ...extra]) unique.set(item.id, item);
+  const groups = new Map<string, Activity[]>();
+  for (const item of unique.values()) {
+    const day = shortDate(item.occurred_at);
+    groups.set(day, [...(groups.get(day) ?? []), item]);
+  }
+
+  async function more() {
+    if (!next || busy) return;
+    setBusy(true);
     setError("");
     try {
-      const data = await api.activity({ limit: 30, type: kind === "all" ? undefined : kind, cursor: reset ? undefined : cursorRef.current ?? undefined });
-      setItems(previous => reset ? data.items : [...previous, ...data.items]);
-      cursorRef.current = data.next_cursor ?? null;
-      setNext(data.next_cursor ?? null);
-    } catch (caught) {
-      setError(caught instanceof ApiClientError ? caught.message : "Unable to load activity.");
-    } finally { setLoading(false); setMore(false); }
-  }, [kind]);
+      const result = await api.activity({ type: kind || undefined, limit: 24, cursor: next });
+      setExtra(previous => [...previous, ...result.items]);
+      setCursor(result.next_cursor ?? null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Couldn’t load more activity.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => void load(true), 0);
-    return () => window.clearTimeout(timer);
-  }, [load]);
+  if (page.error) return <ErrorState message={page.error} retry={page.refresh} />;
+  if (page.loading) return <LoadingState label="Loading activity" />;
+  if (!groups.size) return <Panel><EmptyState icon={<ActivityIcon size={23} />} title={kind ? "No matching activity" : "No activity yet"}
+    description={kind ? "Choose another filter to see more events." : "Events appear here after you import repositories or make changes in the workspace."} /></Panel>;
 
-  return <>
-    <PageHeading eyebrow="Workspace" title="Activity" description="A chronological view of changes across projects, deployments, and notes." action={<label className="text-xs text-muted">Filter <select aria-label="Filter activity type" className="ml-2 h-9 rounded-md border border-border bg-surface px-2 text-xs" value={kind} onChange={event => setKind(event.target.value)}><option value="all">Everything</option><option value="commit">Commits</option><option value="pull_request">Pull requests</option><option value="issue">Issues</option><option value="deployment">Deployments</option><option value="note">Notes</option><option value="snippet">Snippets</option></select></label>} />
-    {error && <div className="mb-4"><ErrorState message={error} retry={() => void load(true)} /></div>}
-    <Panel className="max-w-4xl">
-      {loading ? <div className="space-y-5 p-5">{[0, 1, 2, 3, 4].map(value => <div key={value} className="flex gap-3"><Skeleton className="size-8 rounded-full" /><div className="flex-1"><Skeleton className="h-3 w-2/3" /><Skeleton className="mt-2 h-3 w-1/3" /></div></div>)}</div> : items.length ? <div className="divide-y divide-border">{items.map((item, index) => {
-        const Icon = kindIcon(item.kind);
-        const date = new Date(item.occurred_at);
-        const showDate = index === 0 || new Date(items[index - 1].occurred_at).toDateString() !== date.toDateString();
-        return <div key={item.id}>{showDate && <div className="bg-elevated/45 px-4 py-2 text-[10px] font-semibold uppercase tracking-wider text-faint">{Number.isNaN(date.getTime()) ? "Unknown date" : new Intl.DateTimeFormat(undefined, { dateStyle: "full" }).format(date)}</div>}<div className="flex items-start gap-3 px-4 py-4"><span className="grid size-8 shrink-0 place-items-center rounded-full border border-border bg-elevated text-muted"><Icon size={15} /></span><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-x-2 gap-y-1"><span className="text-[13px] font-medium">{item.title}</span><span className="rounded bg-elevated px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-faint">{item.kind.replace("_", " ")}</span></div>{item.summary && <p className="mt-1 text-xs leading-5 text-muted">{item.summary}</p>}<div className="mt-1.5 flex flex-wrap gap-x-3 text-[10px] text-faint">{item.project && <Link href={`/projects/${encodeURIComponent(item.project.id)}`} className="text-blue-300/80 hover:text-blue-200">{item.project.name}</Link>}{item.actor && <span>by {item.actor}</span>}<time>{timeAgo(item.occurred_at)}</time></div></div>{item.url?.startsWith("https://") && <a href={item.url} target="_blank" rel="noopener noreferrer" aria-label="Open activity source" className="text-faint hover:text-foreground"><ArrowUpRight size={15} /></a>}</div></div>;
-      })}</div> : <EmptyState icon={<ActivityIcon size={24} />} title="No activity yet" description="Connected GitHub events, deployment updates, notes, and snippets will appear in chronological order." />}
-      {next && !loading && <div className="border-t border-border p-3 text-center"><Button variant="ghost" size="sm" disabled={more} onClick={() => void load(false)}>{more ? "Loading…" : "Load older activity"}</Button></div>}
-    </Panel>
-  </>;
+  return <div className="grid max-w-5xl gap-4">
+    {[...groups].map(([day, items]) => <Panel key={day}>
+      <h2 className="border-b border-border px-4 py-3 text-sm font-semibold sm:px-6">{day}</h2>
+      <ul className="divide-y divide-border">{items.map(item => <li key={item.id} className="flex items-start gap-3 px-4 py-4 sm:px-6">
+        <EventIcon kind={item.kind} />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm leading-relaxed font-semibold [overflow-wrap:anywhere]">{item.title}</p>
+          <p className="mt-0.5 text-xs text-muted">{eventLabel(item.kind)}{item.project && <> · <Link className="font-medium text-accent hover:underline" href={`/projects/${item.project.id}`}>{item.project.name}</Link></>}</p>
+          {item.summary && <p className="mt-2 text-sm text-muted [overflow-wrap:anywhere]">{item.summary}</p>}
+        </div>
+        {item.url?.startsWith("https://") && <a href={item.url} aria-label="Open activity source" target="_blank" rel="noreferrer" className="shrink-0 rounded-md p-2 text-muted hover:bg-elevated"><ArrowUpRight size={17} /></a>}
+      </li>)}</ul>
+    </Panel>)}
+    {error && <ErrorState message={error} retry={more} />}
+    {next && !error && <Button onClick={() => void more()} disabled={busy} className="justify-self-center">{busy ? "Loading…" : "Load more activity"}</Button>}
+  </div>;
 }

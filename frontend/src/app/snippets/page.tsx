@@ -1,18 +1,264 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "next/navigation";
-import { Code2, Copy, Heart, Pin, Plus, Search, Trash2, X } from "lucide-react";
-import { api, ApiClientError } from "@/lib/api/client";
-import type { Project, Snippet } from "@/lib/api/types";
-import { timeAgo } from "@/lib/utils";
-import { Button, EmptyState, ErrorState, Panel, Skeleton } from "@/components/ui";
-import { PageHeading } from "@/components/page-heading";
+import * as Dialog from "@radix-ui/react-dialog";
+import { ArrowLeft, CodeXml, Copy, Heart, Pin, Plus, Search, Trash2, X } from "lucide-react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { CodeBlock } from "@/components/code-block";
+import { PageHeading } from "@/components/page-heading";
 import { SnippetHistory } from "@/components/snippet-history";
+import { Button, EmptyState, ErrorState, LoadingState, MoreRows, Panel } from "@/components/ui";
+import { api } from "@/lib/api/client";
+import type { Project, Snippet } from "@/lib/api/types";
+import { collectPages } from "@/lib/pagination";
+import { usePagedResource } from "@/lib/use-paged-resource";
+import { useResource } from "@/lib/use-resource";
+import { cn, shortDate } from "@/lib/utils";
 
-const languages=["typescript","javascript","go","rust","php","python","sql","bash","powershell","dockerfile","yaml","json","luau","text"];
-function SnippetsInner(){const params=useSearchParams();const [items,setItems]=useState<Snippet[]>([]),[projectOptions,setProjectOptions]=useState<Project[]>([]),[selected,setSelected]=useState<Snippet|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(""),[query,setQuery]=useState(""),[language,setLanguage]=useState("all"),[filter,setFilter]=useState("all"),[editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState("");const load=useCallback(async()=>{setLoading(true);setError("");try{const data=await api.snippets({limit:100,q:query||undefined,language:language==="all"?undefined:language,favorite:filter==="favorites"?"true":undefined,pinned:filter==="pinned"?"true":undefined,project_id:params.get("project")??undefined,sort:"recent"});setItems(data.items);const wanted=params.get("open");const opened = wanted ? data.items.find(x=>x.id===wanted) ?? await api.snippet(wanted) : null;setSelected(current=>opened??data.items.find(x=>x.id===current?.id)??data.items[0]??null);}catch(e){setError(e instanceof ApiClientError?e.message:"Unable to load snippets.");}finally{setLoading(false);}},[query,language,filter,params]);useEffect(()=>{const t=setTimeout(()=>void load(),200);return()=>clearTimeout(t)},[load]);useEffect(()=>{const t=window.setTimeout(()=>{void api.projects({limit:100}).then(data=>setProjectOptions(data.items)).catch(()=>setProjectOptions([]))},0);return()=>window.clearTimeout(t)},[]);const [form,setForm]=useState({title:"",description:"",language:"typescript",code:"",tags:"",project_id:""});const openNew=()=>{setSelected(null);setForm({title:"",description:"",language:"typescript",code:"",tags:"",project_id:params.get("project")??""});setEditing(true)};const edit=(s:Snippet)=>{setForm({title:s.title,description:s.description??"",language:s.language,code:s.code,tags:s.tags.map(t=>t.name).join(", "),project_id:s.project_id??s.project?.id??""});setEditing(true)};const save=async()=>{if(!form.title.trim()||!form.code.trim()){setNotice("Add a title and code before saving.");return}setBusy(true);setNotice("");try{const tags=form.tags.split(",").map(t=>t.trim()).filter(Boolean);const saved=selected?await api.updateSnippet(selected.id,{...form,title:form.title.trim(),tags:tags.map(name=>({id:name,name})),project:form.project_id?{id:form.project_id,name:projectOptions.find(p=>p.id===form.project_id)?.name??"Linked project"}:null} as Partial<Snippet>):await api.createSnippet({...form,title:form.title.trim(),tags:tags.map(name=>({id:name,name}))} as Partial<Snippet>);setSelected(saved);setEditing(false);await load();}catch(e){setNotice(e instanceof ApiClientError?e.message:"Could not save snippet.")}finally{setBusy(false)}};const toggle=async(key:"favorite"|"pinned")=>{if(!selected)return;try{const updated={...selected,[key]:!selected[key]};await api.updateSnippetFlags(selected.id,{[key]:updated[key]});setSelected(updated);setItems(a=>a.map(x=>x.id===updated.id?updated:x));}catch(e){setNotice(e instanceof ApiClientError?e.message:"Could not update snippet.")}};const remove=async()=>{if(!selected)return;setBusy(true);try{await api.deleteSnippet(selected.id);setSelected(null);await load()}catch(e){setNotice(e instanceof ApiClientError?e.message:"Could not delete snippet.")}finally{setBusy(false)}};const copy=async()=>{if(!selected)return;try{await navigator.clipboard.writeText(selected.code);setNotice("Copied to clipboard.");void api.copySnippet(selected.id).catch(()=>setNotice("Copied to clipboard. The copy count could not be updated."))}catch{setNotice("Clipboard access is unavailable in this browser.")}};
-const filtered=useMemo(()=>items.filter(item=>language==="all"||item.language.toLowerCase()===language.toLowerCase()),[items,language]);
-return <><PageHeading eyebrow="Library" title="Snippets" description="Reusable code and commands, organized around your projects." action={<Button variant="primary" onClick={openNew}><Plus size={15}/> New snippet</Button>}/><div className="mb-4 flex flex-wrap gap-2"><label className="relative min-w-[180px] flex-1 sm:max-w-xs"><Search size={14} className="absolute left-2.5 top-2.5 text-faint"/><input value={query} onChange={e=>setQuery(e.target.value)} aria-label="Search snippets" placeholder="Search snippets..." className="h-9 w-full rounded-md border border-border bg-surface pl-8 pr-3 text-xs outline-none focus:border-blue-400/50"/></label><select aria-label="Filter snippets" className="h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-muted" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All snippets</option><option value="favorites">Favorites</option><option value="pinned">Pinned</option></select><select aria-label="Filter snippet language" className="h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-muted" value={language} onChange={e=>setLanguage(e.target.value)}><option value="all">All languages</option>{languages.map(l=><option key={l}>{l}</option>)}</select></div>{error?<ErrorState message={error} retry={load}/>:loading?<div className="grid min-h-[440px] gap-3 lg:grid-cols-[280px_1fr]"><Skeleton className="h-[440px]"/><Skeleton className="h-[440px]"/></div>:!filtered.length&&!editing&&!selected?<Panel><EmptyState icon={<Code2 size={24}/>} title="No snippets found" description={filter!=="all"||query?"Try another search or filter, or save a new snippet.":"Keep the commands and code patterns you use often close at hand."} action={<Button size="sm" onClick={openNew}><Plus size={14}/> Create a snippet</Button>}/></Panel>:<div className="grid min-h-[460px] gap-3 lg:grid-cols-[285px_1fr]"><Panel className="overflow-hidden"><div className="border-b border-border px-3 py-2.5 text-[10px] font-semibold uppercase tracking-wider text-faint">{filtered.length} snippets</div><div className="max-h-[65vh] overflow-y-auto">{filtered.map(s=><button key={s.id} onClick={()=>{setSelected(s);setEditing(false);setNotice("")}} className={`w-full border-b border-border px-3.5 py-3 text-left transition-colors ${selected?.id===s.id?"bg-blue-500/[.08]":"hover:bg-elevated/60"}`}><span className="flex items-center gap-2"><span className="truncate text-xs font-medium">{s.title}</span>{s.pinned&&<Pin size={11} className="shrink-0 text-blue-300"/>}{s.favorite&&<Heart size={11} className="shrink-0 fill-rose-400 text-rose-400"/>}</span><span className="mt-1.5 flex justify-between gap-2 text-[10px] text-faint"><span>{s.language}{s.project?` · ${s.project.name}`:""}</span><span className="shrink-0">{timeAgo(s.updated_at)}</span></span></button>)}</div></Panel><Panel className="min-w-0 overflow-hidden">{selected&&!editing?<><div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-4 py-4"><div className="min-w-0"><div className="flex items-center gap-2"><h2 className="truncate text-sm font-semibold">{selected.title}</h2>{selected.pinned&&<Pin size={13} className="text-blue-300"/>}</div><p className="mt-1 text-xs text-muted">{selected.description||selected.project?.name||""}</p><div className="mt-2 flex flex-wrap gap-1">{selected.tags.map(tag=><span key={tag.id} className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-muted">{tag.name}</span>)}</div></div><div className="flex gap-1"><Button size="icon" aria-label="Copy code" onClick={()=>void copy()}><Copy size={14}/></Button><Button size="icon" aria-label="Toggle favorite" aria-pressed={selected.favorite} onClick={()=>void toggle("favorite")}><Heart size={14} className={selected.favorite?"fill-rose-400 text-rose-400":""}/></Button><Button size="icon" aria-label="Toggle pin" aria-pressed={selected.pinned} onClick={()=>void toggle("pinned")}><Pin size={14} className={selected.pinned?"text-blue-300":""}/></Button><Button size="sm" onClick={()=>edit(selected)}>Edit</Button><Button size="icon" variant="ghost" aria-label="Delete snippet" onClick={()=>void remove()} disabled={busy}><Trash2 size={14}/></Button></div></div><div className="flex items-center justify-between border-b border-border px-4 py-2 text-[10px] text-faint"><span className="font-mono">{selected.language}</span><span>Updated {timeAgo(selected.updated_at)}</span></div><CodeBlock code={selected.code} language={selected.language}/><SnippetHistory snippetId={selected.id} language={selected.language}/>{notice&&<p role="status" className="border-t border-border px-4 py-2 text-xs text-muted">{notice}</p>}</>:editing?<div className="p-4"><div className="mb-4 flex items-center justify-between"><h2 className="text-sm font-semibold">{selected?"Edit snippet":"New snippet"}</h2><Button size="icon" variant="ghost" aria-label="Close editor" onClick={()=>setEditing(false)}><X size={15}/></Button></div><div className="grid gap-3 sm:grid-cols-2"><label className="text-xs text-muted">Title<input className="mt-1.5 h-9 w-full rounded border border-border bg-canvas px-2.5 text-sm text-foreground outline-none focus:border-blue-400/50" value={form.title} onChange={e=>setForm({...form,title:e.target.value})} required/></label><label className="text-xs text-muted">Language<select className="mt-1.5 h-9 w-full rounded border border-border bg-canvas px-2.5 text-sm text-foreground" value={form.language} onChange={e=>setForm({...form,language:e.target.value})}>{languages.map(l=><option key={l}>{l}</option>)}</select></label><label className="text-xs text-muted sm:col-span-2">Description<input className="mt-1.5 h-9 w-full rounded border border-border bg-canvas px-2.5 text-sm text-foreground" value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label><label className="text-xs text-muted sm:col-span-2">Project association<select className="mt-1.5 h-9 w-full rounded border border-border bg-canvas px-2.5 text-sm text-foreground" value={form.project_id} onChange={e=>setForm({...form,project_id:e.target.value})}><option value="">No project</option>{form.project_id&&!projectOptions.some(p=>p.id===form.project_id)&&<option value={form.project_id}>Linked project</option>}{projectOptions.map(project=><option key={project.id} value={project.id}>{project.name}</option>)}</select></label><label className="text-xs text-muted sm:col-span-2">Tags <span className="text-faint">(comma separated)</span><input className="mt-1.5 h-9 w-full rounded border border-border bg-canvas px-2.5 text-sm text-foreground" value={form.tags} onChange={e=>setForm({...form,tags:e.target.value})}/></label><label className="text-xs text-muted sm:col-span-2">Code<textarea aria-label="Code" spellCheck={false} className="mt-1.5 min-h-56 w-full resize-y rounded border border-border bg-[#101318] p-3 font-mono text-xs leading-5 text-foreground outline-none focus:border-blue-400/50" value={form.code} onChange={e=>setForm({...form,code:e.target.value})} required/></label></div>{notice&&<p role="alert" className="mt-3 text-xs text-amber-300">{notice}</p>}<div className="mt-4 flex justify-end gap-2"><Button variant="ghost" onClick={()=>setEditing(false)}>Cancel</Button><Button variant="primary" disabled={busy} onClick={()=>void save()}>{busy?"Saving…":"Save snippet"}</Button></div></div>:<EmptyState icon={<Code2 size={24}/>} title="Select a snippet" description="Choose an item from the list or create a new snippet." action={<Button size="sm" onClick={openNew}><Plus size={14}/> New snippet</Button>}/>}</Panel></div>}</>}
-export default function SnippetsPage(){return <Suspense fallback={<div className="p-8"><Skeleton className="h-80"/></div>}><SnippetsInner/></Suspense>}
+const languages = ["typescript", "javascript", "go", "rust", "php", "python", "sql", "bash", "powershell", "dockerfile", "yaml", "json", "luau", "html", "css", "text"];
+const loadProjects = () => collectPages(offset => api.projects({ limit: 100, offset }));
+const filters = [
+  { value: "all", label: "All snippets" }, { value: "favorites", label: "Favorites" }, { value: "pinned", label: "Pinned" },
+] as const;
+
+type Filter = typeof filters[number]["value"];
+type Form = { title: string; description: string; language: string; code: string; tags: string; project_id: string };
+
+export default function SnippetsPage() {
+  return <Suspense fallback={<LoadingState label="Loading snippets" />}><SnippetsContent /></Suspense>;
+}
+
+function SnippetsContent() {
+  const params = useSearchParams();
+  const router = useRouter();
+  const projectId = params.get("project") ?? "";
+  const selectedId = params.get("open");
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [language, setLanguage] = useState("");
+  const [editor, setEditor] = useState<Snippet | "new" | null>(params.has("new") ? "new" : null);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(search.trim()), 180);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const load = useCallback((offset?: string) => api.snippets({
+    limit: 24, offset, q: query || undefined, language: language || undefined, project_id: projectId || undefined,
+    favorite: filter === "favorites" ? "true" : undefined, pinned: filter === "pinned" ? "true" : undefined,
+  }), [query, language, projectId, filter]);
+  const snippets = usePagedResource(load, "Couldn’t load snippets.");
+  const loadSelected = useCallback(() => selectedId ? api.snippet(selectedId) : Promise.resolve(null), [selectedId]);
+  const selection = useResource(loadSelected, "Couldn’t load the selected snippet.");
+  const items = snippets.items;
+  const selected = selection.data?.id === selectedId ? selection.data : items.find(item => item.id === selectedId);
+
+  function select(id?: string) {
+    setNotice("");
+    setError("");
+    const next = new URLSearchParams();
+    if (projectId) next.set("project", projectId);
+    if (id) next.set("open", id);
+    router.replace(next.size ? `/snippets?${next}` : "/snippets", { scroll: false });
+  }
+
+  async function toggle(key: "favorite" | "pinned", item: Snippet) {
+    setBusy(true);
+    setError("");
+    try {
+      await api.updateSnippetFlags(item.id, { [key]: !item[key] });
+      await Promise.all([snippets.refresh(), selection.refresh()]);
+    } catch (cause) {
+      setError(message(cause, "Couldn’t update the snippet."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy(item: Snippet) {
+    try {
+      await navigator.clipboard.writeText(item.code);
+      setNotice("Copied to clipboard.");
+      void api.copySnippet(item.id).catch(() => {});
+    } catch {
+      setNotice("Copy is unavailable. You can select the code and copy it manually.");
+    }
+  }
+
+  async function remove(item: Snippet) {
+    setBusy(true);
+    setError("");
+    try {
+      await api.deleteSnippet(item.id);
+      setConfirmDelete(false);
+      select();
+      setNotice("Snippet deleted.");
+      await snippets.refresh();
+    } catch (cause) {
+      setConfirmDelete(false);
+      setError(message(cause, "Couldn’t delete the snippet."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    <PageHeading title="Snippets" description="Save and find the code you reach for often."
+      action={<Button variant="primary" onClick={() => setEditor("new")}><Plus size={17} aria-hidden="true" /> New snippet</Button>} />
+    {projectId && <p className="mb-3 text-sm text-muted">Showing snippets for one project. <Link href="/snippets" className="font-semibold text-accent hover:underline">Show all snippets</Link></p>}
+    {notice && <p role="status" className="mb-3 rounded-xl border border-indigo-100 bg-indigo-50 px-4 py-2.5 text-sm text-indigo-900">{notice}</p>}
+    {error && <div className="mb-3"><ErrorState message={error} /></div>}
+    <div className="grid items-start gap-4 xl:grid-cols-[minmax(260px,330px)_minmax(0,1fr)]">
+      <Panel className={cn("overflow-hidden", selectedId && "hidden xl:block")}>
+        <div className="grid gap-2 border-b border-border p-3.5">
+          <label className="relative block">
+            <Search size={16} className="absolute top-3 left-3 text-faint" aria-hidden="true" />
+            <input className="field pl-9" type="search" aria-label="Search snippets" placeholder="Search snippets" value={search} onChange={event => setSearch(event.target.value)} />
+          </label>
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-elevated p-1" aria-label="Filter snippets">
+            {filters.map(item => <button key={item.value} type="button" aria-pressed={filter === item.value}
+              onClick={() => setFilter(item.value)}
+              className={cn("min-h-9 rounded-lg px-1 text-xs font-semibold", filter === item.value ? "bg-white text-accent shadow-sm" : "text-muted hover:text-foreground")}>
+              {item.label}
+            </button>)}
+          </div>
+          <select aria-label="Filter snippet language" value={language} onChange={event => setLanguage(event.target.value)} className="field">
+            <option value="">All languages</option>{languages.map(item => <option key={item}>{item}</option>)}
+          </select>
+        </div>
+        {snippets.error ? <div className="p-3"><ErrorState message={snippets.error} retry={snippets.refresh} /></div> :
+          snippets.loading ? <LoadingState label="Loading snippets" /> :
+          !items.length ? <EmptyState icon={<CodeXml size={21} />} title="No snippets found" description={query || filter !== "all" || language ? "Try a different search or filter." : "Add your first reusable code snippet."}
+            action={!query && filter === "all" && !language && <Button size="sm" onClick={() => setEditor("new")}>Create a snippet</Button>} /> :
+          <ul className="max-h-[64dvh] divide-y divide-border overflow-auto">
+            {items.map(item => <li key={item.id}><button type="button" aria-current={selectedId === item.id ? "true" : undefined} onClick={() => select(item.id)}
+              className={cn("flex min-h-[64px] w-full items-start gap-3 px-4 py-3 text-left", selectedId === item.id ? "bg-[#f0edff]" : "hover:bg-canvas")}>
+              <CodeXml size={18} aria-hidden="true" className="mt-0.5 shrink-0 text-accent" />
+              <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold">{item.title}</span>
+                <span className="mt-1 block truncate text-xs text-muted">{[item.language, item.project?.name].filter(Boolean).join(" · ")}</span></span>
+              {item.pinned && <Pin size={14} aria-label="Pinned" role="img" className="shrink-0 text-accent" />}
+            </button></li>)}
+          </ul>}
+        <MoreRows {...snippets} label="Load more snippets" />
+      </Panel>
+      <Panel className={cn("overflow-hidden", !selectedId && "hidden xl:block")}>
+        <div className="border-b border-border p-2 xl:hidden"><Button variant="ghost" size="sm" onClick={() => select()}><ArrowLeft size={17} aria-hidden="true" /> Back to snippets</Button></div>
+        {selection.error ? <div className="p-4"><ErrorState message={selection.error} retry={selection.refresh} /></div> :
+          selected ? <>
+            <div className="p-4 sm:p-5">
+              <h2 className="text-[1.5rem] font-bold tracking-tight [overflow-wrap:anywhere]">{selected.title}</h2>
+              {selected.description && <p className="mt-2 text-sm leading-relaxed text-muted [overflow-wrap:anywhere]">{selected.description}</p>}
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                {selected.project && <Link href={`/projects/${encodeURIComponent(selected.project.id)}`} className="rounded-md bg-indigo-50 px-2 py-1 text-xs font-semibold text-indigo-800 hover:underline">{selected.project.name}</Link>}
+                {selected.tags.map(tag => <span key={tag.id} className="rounded-md bg-elevated px-2 py-1 text-xs text-muted">{tag.name}</span>)}
+              </div>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <Button variant="primary" size="sm" onClick={() => void copy(selected)}><Copy size={15} aria-hidden="true" /> Copy code</Button>
+                <Button size="sm" aria-label="Toggle favorite" aria-pressed={selected.favorite} disabled={busy} onClick={() => void toggle("favorite", selected)}><Heart size={16} fill={selected.favorite ? "currentColor" : "none"} aria-hidden="true" /></Button>
+                <Button size="sm" aria-label="Toggle pin" aria-pressed={selected.pinned} disabled={busy} onClick={() => void toggle("pinned", selected)}><Pin size={16} fill={selected.pinned ? "currentColor" : "none"} aria-hidden="true" /></Button>
+                <Button size="sm" onClick={() => setEditor(selected)}>Edit</Button>
+                <Button variant="danger" size="sm" aria-label="Delete snippet" onClick={() => setConfirmDelete(true)}><Trash2 size={15} aria-hidden="true" /></Button>
+              </div>
+            </div>
+            <div className="code-surface">
+              <div className="flex flex-wrap justify-between gap-2 border-b border-white/10 px-4 py-2.5 text-xs text-[#d4cfea] sm:px-5">
+                <span className="font-mono">{selected.language}</span><span>Updated {shortDate(selected.updated_at)}</span>
+              </div>
+              <CodeBlock code={selected.code} language={selected.language} />
+            </div>
+            <SnippetHistory key={`${selected.id}-${selected.updated_at}`} snippetId={selected.id} language={selected.language} />
+          </> : selectedId && selection.loading ? <LoadingState label="Opening snippet" /> :
+          <EmptyState icon={<CodeXml size={24} />} title="Select a snippet" description="Choose a snippet to view its code, tags, and version history." />}
+      </Panel>
+    </div>
+    {editor && <SnippetEditor initial={editor === "new" ? undefined : editor} projectId={projectId} onClose={() => {
+      setEditor(null);
+      if (params.has("new")) select(selectedId ?? undefined);
+    }} onSaved={async item => {
+      setEditor(null);
+      select(item.id);
+      setNotice("Snippet saved.");
+      await Promise.all([snippets.refresh(), item.id === selectedId ? selection.refresh() : Promise.resolve()]);
+    }} />}
+    {confirmDelete && selected && <Dialog.Root open onOpenChange={setConfirmDelete}><Dialog.Portal>
+      <Dialog.Overlay className="fixed inset-0 z-[65] bg-[#17162b]/45" />
+      <Dialog.Content className="fixed top-1/2 left-1/2 z-[66] w-[calc(100%-2rem)] max-w-md -translate-1/2 rounded-2xl bg-white p-5 shadow-2xl">
+        <Dialog.Title className="text-lg font-bold">Delete snippet?</Dialog.Title>
+        <Dialog.Description className="mt-2 text-sm text-muted">This also removes its version history.</Dialog.Description>
+        <div className="mt-5 flex justify-end gap-2"><Dialog.Close asChild><Button>Cancel</Button></Dialog.Close>
+          <Button variant="danger" disabled={busy} onClick={() => void remove(selected)}>Delete snippet</Button></div>
+      </Dialog.Content>
+    </Dialog.Portal></Dialog.Root>}
+  </>;
+}
+
+function SnippetEditor({ initial, projectId, onClose, onSaved }: {
+  initial?: Snippet; projectId: string; onClose: () => void; onSaved: (item: Snippet) => Promise<void>;
+}) {
+  const [form, setForm] = useState<Form>({
+    title: initial?.title ?? "", description: initial?.description ?? "", code: initial?.code ?? "",
+    language: initial?.language ?? "typescript", tags: initial?.tags.map(tag => tag.name).join(", ") ?? "",
+    project_id: initial?.project_id ?? projectId,
+  });
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const projects = useResource(loadProjects, "Couldn’t load projects.");
+  const available = projects.data ?? [];
+  const missingProject = form.project_id && !available.some(project => project.id === form.project_id);
+  const availableLanguages = languages.includes(form.language) ? languages : [...languages, form.language];
+
+  function change(key: keyof Form, value: string) {
+    setForm(previous => ({ ...previous, [key]: value }));
+  }
+
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending || !form.title.trim() || !form.code.trim()) return;
+    setPending(true);
+    setError("");
+    try {
+      const value = { ...form, title: form.title.trim(), project_id: form.project_id || null,
+        tags: form.tags.split(",").map(tag => tag.trim()).filter(Boolean).map(name => ({ id: name, name })) };
+      const saved = initial ? await api.updateSnippet(initial.id, value) : await api.createSnippet(value);
+      await onSaved(saved);
+    } catch (cause) {
+      setError(message(cause, "Couldn’t save the snippet."));
+      setPending(false);
+    }
+  }
+
+  return <Dialog.Root open onOpenChange={open => { if (!open && !pending) onClose(); }}><Dialog.Portal>
+    <Dialog.Overlay className="fixed inset-0 z-[65] bg-[#17162b]/50" />
+    <Dialog.Content aria-describedby={undefined} className="fixed top-1/2 left-1/2 z-[66] max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-2xl -translate-1/2 overflow-y-auto rounded-2xl bg-white shadow-2xl">
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-border bg-white px-4 py-3 sm:px-6">
+        <Dialog.Title className="text-lg font-bold tracking-tight">{initial ? "Edit snippet" : "New snippet"}</Dialog.Title>
+        <Dialog.Close asChild><Button size="icon" variant="ghost" disabled={pending} aria-label="Close editor"><X size={19} aria-hidden="true" /></Button></Dialog.Close>
+      </div>
+      <form className="grid gap-4 px-4 py-4 sm:grid-cols-2 sm:px-6" onSubmit={save}>
+        <label className="grid gap-1.5 text-sm font-medium">Title<input required maxLength={200} className="field" value={form.title} onChange={event => change("title", event.target.value)} /></label>
+        <label className="grid gap-1.5 text-sm font-medium">Language<select aria-label="Language" className="field" value={form.language} onChange={event => change("language", event.target.value)}>{availableLanguages.map(item => <option key={item}>{item}</option>)}</select></label>
+        <label className="grid gap-1.5 text-sm font-medium sm:col-span-2">Description<input maxLength={2000} className="field" value={form.description} onChange={event => change("description", event.target.value)} /></label>
+        <label className="grid gap-1.5 text-sm font-medium">Project association<select aria-label="Project association" className="field" value={form.project_id} onChange={event => change("project_id", event.target.value)}>
+          <option value="">No project</option>{missingProject && <option value={form.project_id}>{initial?.project?.name ?? "Linked project"}</option>}
+          {available.map((project: Project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select></label>
+        <label className="grid gap-1.5 text-sm font-medium">Tags<input className="field" placeholder="Separate tags with commas" value={form.tags} onChange={event => change("tags", event.target.value)} /></label>
+        {projects.error && <p role="status" className="text-sm text-muted sm:col-span-2">{projects.error}</p>}
+        <label className="grid gap-1.5 text-sm font-medium sm:col-span-2">Code
+          <textarea required aria-label="Code" spellCheck={false} className="field code-surface min-h-44 resize-y font-mono text-xs leading-6" value={form.code} onChange={event => change("code", event.target.value)} />
+        </label>
+        {error && <div className="sm:col-span-2"><ErrorState message={error} /></div>}
+        <div className="flex justify-end gap-2 sm:col-span-2"><Dialog.Close asChild><Button disabled={pending}>Cancel</Button></Dialog.Close>
+          <Button type="submit" variant="primary" disabled={pending || !form.title.trim() || !form.code.trim()}>{pending ? "Saving…" : "Save snippet"}</Button></div>
+      </form>
+    </Dialog.Content>
+  </Dialog.Portal></Dialog.Root>;
+}
+
+function message(cause: unknown, fallback: string) { return cause instanceof Error ? cause.message : fallback; }

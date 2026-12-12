@@ -126,6 +126,7 @@ paths:
     get:
       summary: List project notes
       parameters:
+        - { name: note_id, in: query, schema: { type: string, format: uuid }, description: Fetch one note belonging to the project }
         - { $ref: '#/components/parameters/Id' }
         - { $ref: '#/components/parameters/Limit' }
         - { $ref: '#/components/parameters/Offset' }
@@ -322,7 +323,7 @@ paths:
         '200': { description: Credential removed }
   /api/v1/sync/github:
     post:
-      summary: Manually synchronize GitHub
+      summary: Import the repository catalog and synchronize a batch of GitHub activity
       responses:
         '200': { description: Batch sync counts and has_more continuation flag }
         '409': { description: Synchronization already running }

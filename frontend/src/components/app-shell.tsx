@@ -1,33 +1,92 @@
 "use client";
 
+import { Activity, ChevronRight, CodeXml, FolderGit2, LayoutGrid, Search, Settings2 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
-import { Activity, Boxes, ChevronLeft, Command, Code2, LayoutDashboard, Menu, Search, Settings2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "@/lib/api/client";
+import type { User } from "@/lib/api/types";
 import { cn } from "@/lib/utils";
 import { SearchPalette } from "./search-palette";
+import { BrandMark } from "./ui";
 
-const nav = [
-  { href: "/", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/projects", label: "Projects", icon: Boxes },
-  { href: "/activity", label: "Activity", icon: Activity },
-  { href: "/snippets", label: "Snippets", icon: Code2 },
-];
+const navigation = [
+  { href: "/", name: "Overview", icon: LayoutGrid },
+  { href: "/projects", name: "Projects", icon: FolderGit2 },
+  { href: "/activity", name: "Activity", icon: Activity },
+  { href: "/snippets", name: "Snippets", icon: CodeXml },
+  { href: "/settings", name: "Settings", icon: Settings2 },
+] as const;
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const [collapsed, setCollapsed] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  useEffect(() => { const timer = window.setTimeout(() => setCollapsed(localStorage.getItem("devhub-sidebar-collapsed") === "true"), 0); return () => window.clearTimeout(timer); }, []);
-  useEffect(() => { const onKey = (event: KeyboardEvent) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setSearchOpen(true); } }; window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, []);
-  useEffect(() => { const openSearch = () => setSearchOpen(true); window.addEventListener("devhub:search", openSearch); return () => window.removeEventListener("devhub:search", openSearch); }, []);
-  const toggleCollapsed = () => setCollapsed(current => { const next = !current; localStorage.setItem("devhub-sidebar-collapsed", String(next)); return next; });
-  const sidebar = <aside className={cn("flex h-full flex-col border-r border-border bg-[#101318] transition-[width] duration-200", collapsed ? "w-[68px]" : "w-[224px]")}>
-    <div className="flex h-14 items-center gap-3 border-b border-border px-4"><div className="grid size-7 shrink-0 place-items-center rounded-md bg-blue-500 text-xs font-bold text-white">D</div>{!collapsed && <span className="text-sm font-semibold tracking-tight">DevHub</span>}<button aria-label="Close navigation" className="ml-auto rounded p-1 text-muted md:hidden" onClick={() => setMobileOpen(false)}><X size={17}/></button></div>
-    <div className="px-3 pt-5"><p className={cn("mb-2 px-2 text-[10px] font-semibold uppercase tracking-[.14em] text-faint", collapsed && "sr-only")}>Workspace</p><nav aria-label="Main navigation" className="space-y-1">{nav.map(({ href, label, icon: Icon }) => { const active = href === "/" ? pathname === "/" : pathname.startsWith(href); return <Link key={href} href={href} onClick={() => setMobileOpen(false)} aria-current={active ? "page" : undefined} aria-label={collapsed ? label : undefined} className={cn("flex h-9 items-center gap-3 rounded-md px-2.5 text-[13px] transition-colors", active ? "bg-blue-500/10 text-blue-300" : "text-muted hover:bg-elevated hover:text-foreground", collapsed && "justify-center px-0")}><Icon size={17} strokeWidth={1.8}/>{!collapsed && label}{active && !collapsed && <span className="ml-auto size-1.5 rounded-full bg-blue-400"/>}</Link>; })}</nav></div>
-    <div className="mt-auto border-t border-border p-3"><Link href="/settings" title={collapsed ? "Settings" : undefined} className={cn("flex h-9 items-center gap-3 rounded-md px-2.5 text-[13px] text-muted hover:bg-elevated hover:text-foreground", collapsed && "justify-center px-0")}><Settings2 size={17} strokeWidth={1.8}/>{!collapsed && "Settings"}</Link><button aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} className="mt-1 hidden h-8 w-full items-center justify-center rounded text-faint hover:bg-elevated hover:text-foreground md:flex" onClick={toggleCollapsed}><ChevronLeft size={16} className={cn("transition-transform", collapsed && "rotate-180")}/>{!collapsed && <span className="ml-2 text-xs">Collapse</span>}</button></div>
-  </aside>;
-  if (pathname === "/sign-in") return <main className="min-h-screen bg-canvas px-4 text-foreground">{children}</main>;
-  return <div className="min-h-screen bg-canvas text-foreground"><div className="flex min-h-screen"><div className="sticky top-0 hidden h-screen md:block">{sidebar}</div><div className="min-w-0 flex-1"><header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-canvas/95 px-4 backdrop-blur md:px-7"><button aria-label="Open navigation" className="-ml-1 rounded p-2 text-muted hover:bg-elevated md:hidden" onClick={() => setMobileOpen(true)}><Menu size={18}/></button><div className="hidden text-xs text-faint sm:block">Workspace <span className="px-1.5">/</span><span className="text-muted">{pathname === "/" ? "Overview" : pathname.split("/").filter(Boolean).at(-1)?.replace(/-/g, " ")}</span></div><button onClick={() => setSearchOpen(true)} className="ml-auto flex h-8 w-full max-w-[260px] items-center gap-2 rounded-md border border-border bg-surface px-2.5 text-left text-xs text-faint hover:border-[#454c59] hover:text-muted"><Search size={14}/><span className="flex-1">Search anything...</span><kbd className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 font-mono text-[10px]"><Command size={10}/>K</kbd></button><Link href="/settings" aria-label="Account and settings" className="grid size-8 place-items-center rounded-full border border-border bg-elevated text-xs font-medium text-muted hover:text-foreground">D</Link></header><main className="mx-auto w-full max-w-[1440px] px-4 py-7 md:px-7 md:py-8">{children}</main></div></div>{mobileOpen && <div className="fixed inset-0 z-50 md:hidden"><button className="absolute inset-0 bg-black/60" aria-label="Close navigation" onClick={() => setMobileOpen(false)}/><div className="relative h-full w-[270px]">{sidebar}</div></div>}<SearchPalette open={searchOpen} onOpenChange={setSearchOpen}/></div>;
+  const signedOut = pathname === "/sign-in";
+  const [open, setOpen] = useState(false);
+  const [user, setUser] = useState<User>();
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const section = navigation.find(({ href }) => href === "/" ? pathname === "/" : pathname.startsWith(href)) ?? navigation[0];
+  const openSearch = useCallback(() => setOpen(true), []);
+
+  useEffect(() => {
+    if (signedOut) return;
+    let active = true;
+    void api.me().then(account => { if (active) setUser(account); }).catch(() => {});
+    return () => { active = false; };
+  }, [signedOut]);
+
+  useEffect(() => {
+    if (signedOut) return;
+    function onKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        openSearch();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openSearch, signedOut]);
+
+  if (signedOut) return <main>{children}</main>;
+  const initials = (user?.name || user?.email || "D").trim().split(/\s+/).slice(0, 2).map(word => word[0]).join("").toUpperCase();
+
+  return <div className="min-h-screen lg:pl-[230px]">
+    <a href="#main-content" className="sr-only rounded-lg bg-accent px-4 py-2 text-white focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[90]">Skip to content</a>
+    <aside className="workspace-sidebar fixed inset-y-0 left-0 z-40 hidden w-[230px] flex-col px-4 lg:flex">
+      <Link href="/" className="mx-2 flex h-[82px] items-center gap-3 rounded-sm text-white">
+        <BrandMark /><span className="text-xl font-bold tracking-[-.055em]">DevHub</span>
+      </Link>
+      <nav aria-label="Main navigation" className="mt-5 grid gap-1.5">
+        {navigation.map(({ href, name, icon: Icon }) => <Link key={href} href={href} aria-current={section.href === href ? "page" : undefined}
+          className={cn("group flex min-h-11 items-center gap-3 rounded-xl px-3 text-sm font-medium transition-colors", section.href === href ? "bg-[#36305c] text-[#f2ebff]" : "text-[#c0c3da] hover:bg-white/8 hover:text-white")}>
+          <Icon size={18} aria-hidden="true" className={section.href === href ? "text-[#c3afff]" : undefined} />
+          {name}{section.href === href && <span aria-hidden="true" className="ml-auto size-1.5 rounded-full bg-[#b7a7fd]" />}
+        </Link>)}
+      </nav>
+      <Link href="/settings" className="mb-4 mt-auto flex min-h-14 items-center gap-3 rounded-xl border border-white/10 px-3 py-2 hover:bg-white/8">
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[#3e365f] text-xs font-semibold text-[#e5dbff]">{initials}</span>
+        <span className="min-w-0 flex-1 truncate text-sm">{user?.name || "Account"}</span><ChevronRight size={15} aria-hidden="true" />
+      </Link>
+    </aside>
+    <header className="sticky top-0 z-30 flex min-h-16 items-center justify-between gap-3 border-b border-border bg-white/95 px-4 backdrop-blur sm:px-7 lg:px-9">
+      <Link href="/" className="flex items-center gap-2 text-lg font-bold tracking-tight lg:hidden"><BrandMark className="size-8" /> DevHub</Link>
+      <div className="hidden items-center gap-2 text-sm text-muted lg:flex">
+        <span>Workspace</span><ChevronRight size={14} aria-hidden="true" /><span className="font-semibold text-foreground">{section.name}</span>
+      </div>
+      <button ref={searchButton} type="button" onClick={openSearch} aria-haspopup="dialog"
+        className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-border bg-canvas px-3 text-sm text-muted hover:bg-elevated sm:min-w-56">
+        <Search size={17} aria-hidden="true" /><span>Search<span className="hidden sm:inline"> workspace</span></span>
+        <kbd className="ml-auto hidden rounded-md border border-border bg-white px-1.5 py-0.5 font-sans text-[11px] font-semibold leading-none sm:inline">Ctrl K</kbd>
+      </button>
+    </header>
+    <main id="main-content" tabIndex={-1} className="workspace-main mx-auto w-full max-w-[1490px] px-4 pb-25 pt-6 outline-none sm:px-7 sm:pt-8 lg:px-9 lg:pb-10">
+      {children}
+    </main>
+    <nav aria-label="Main navigation" className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border bg-white px-1 pt-1 pb-[max(.25rem,env(safe-area-inset-bottom))] lg:hidden">
+      {navigation.map(({ href, name, icon: Icon }) => <Link href={href} key={href} aria-current={href === section.href ? "page" : undefined}
+        className={cn("mx-0.5 flex min-h-12 flex-col items-center justify-center gap-1 rounded-lg text-[11px] font-semibold", href === section.href ? "bg-[#edeaff] text-accent" : "text-muted hover:bg-canvas")}>
+        <Icon size={18} aria-hidden="true" />{name}
+      </Link>)}
+    </nav>
+    <SearchPalette open={open} onOpenChange={value => { setOpen(value); if (!value) requestAnimationFrame(() => searchButton.current?.focus()); }} />
+  </div>;
 }

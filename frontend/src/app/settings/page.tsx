@@ -1,113 +1,162 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { api, ApiClientError } from "@/lib/api/client";
-import type { IntegrationStatus, User } from "@/lib/api/types";
-import { shortDate } from "@/lib/utils";
-import { Button, ErrorState, Panel, PanelHeading, Skeleton } from "@/components/ui";
+import { Check, Github, LogOut, RefreshCw, Triangle, UserRound } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { PageHeading } from "@/components/page-heading";
+import { Button, buttonStyles, ErrorState, LoadingState, Panel, PanelHeading } from "@/components/ui";
+import { api } from "@/lib/api/client";
+import type { IntegrationStatus } from "@/lib/api/types";
+import { useResource } from "@/lib/use-resource";
+import { cn, shortDate } from "@/lib/utils";
+
+const loadSettings = async () => {
+  const [account, integrations] = await Promise.all([api.me(), api.integrations()]);
+  return { account, integrations };
+};
 
 export default function SettingsPage() {
-  const [integrations, setIntegrations] = useState<IntegrationStatus[]>([]);
-  const [user, setUser] = useState<User>();
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [token, setToken] = useState("");
-  const [teamId, setTeamId] = useState("");
+  const settings = useResource(loadSettings, "Couldn’t load settings.");
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState("");
+  const account = settings.data?.account;
 
-  const load = useCallback(async () => {
+  async function signOut() {
+    setSigningOut(true);
+    setSignOutError("");
     try {
-      const [list, account] = await Promise.all([api.integrations(), api.me()]);
-      setIntegrations(list);
-      setUser(account);
-    } catch (error) {
-      setError(message(error));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => void load(), 0);
-    return () => window.clearTimeout(timer);
-  }, [load]);
-
-  async function perform(operation: () => Promise<unknown>, success?: string) {
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const result = await operation();
-      setNotice(success ?? (typeof result === "string" ? result : ""));
-    } catch (error) {
-      setError(message(error));
-    } finally {
-      await load();
-      setBusy(false);
+      await api.logout();
+      window.location.replace("/sign-in");
+    } catch (cause) {
+      setSignOutError(formatError(cause));
+      setSigningOut(false);
     }
   }
 
   return <>
-    <PageHeading eyebrow="Workspace" title="Settings" description="Manage your account and provider connections." />
-    <div className="grid max-w-4xl gap-4">
-      {error && <ErrorState message={error} retry={() => { setError(""); void load(); }} />}
-      {notice && <p role="status" className="text-sm text-emerald-300">{notice}</p>}
-      <Panel>
-        <PanelHeading title="Account" />
-        {loading ? <Skeleton className="m-4 h-8 w-48" /> : user &&
-          <div className="flex flex-wrap items-center justify-between gap-3 p-4">
-            <div><p className="font-medium">{user.name || "GitHub account"}</p>{user.email && <p className="text-xs text-muted">{user.email}</p>}</div>
-            <Button disabled={busy} onClick={() => void perform(async () => {
-              await api.logout();
-              window.location.replace("/sign-in");
-            }, "Signed out.")}>Sign out</Button>
-          </div>}
-      </Panel>
-      <Panel>
-        <PanelHeading title="Integrations" />
-        {loading ? <Skeleton className="m-4 h-20" /> : integrations.map(item =>
-          <section key={item.provider} className="space-y-3 border-b border-border p-4 last:border-b-0">
-            <h2 className="font-medium">{item.provider === "github" ? "GitHub" : "Vercel"}</h2>
-            <p className="text-sm text-muted">{item.connected ? "Connected" : "Disconnected"}
-              {item.last_synced_at && ` · Last synced ${shortDate(item.last_synced_at)}`}
-            </p>
-            {item.sync_error && <p className="text-sm text-red-300">{item.sync_error} Cached data may be out of date.</p>}
-            {item.connected ? <div className="flex flex-wrap gap-2">
-              <Button variant="primary" disabled={busy || item.sync_state === "syncing"}
-                onClick={() => void perform(async () => {
-                  const { sync } = await api.sync(item.provider);
-                  return sync.has_more ? "Batch synchronized. Run sync again to continue, or let the scheduled sync pick it up." : "Synchronization finished.";
-                })}>
-                {item.sync_state === "syncing" ? "Syncing…" : item.provider === "github" ? "Import and sync repositories" : "Sync deployments"}
-              </Button>
-              <Button disabled={busy} onClick={() => void perform(() => api.disconnect(item.provider), "Provider disconnected.")}>Disconnect</Button>
-              <Button disabled={busy} onClick={() => void load()}>Refresh status</Button>
-            </div> : item.provider === "github" ?
-              <a className="inline-flex text-sm text-blue-300 hover:underline" href={api.signInUrl()}>Connect GitHub</a> :
-              <form className="grid max-w-lg gap-3" onSubmit={event => {
-                event.preventDefault();
-                const credential = token.trim();
-                setToken("");
-                void perform(() => api.saveVercel(credential, teamId.trim() || undefined), "Vercel connected. Sync to import projects.");
-              }}>
-                <label className="grid gap-1 text-sm">Vercel access token
-                  <input required minLength={10} maxLength={500} type="password" value={token} autoComplete="off"
-                    onChange={event => setToken(event.target.value)} className="rounded border border-border bg-canvas p-2" />
-                </label>
-                <label className="grid gap-1 text-sm">Team ID (optional)
-                  <input maxLength={100} value={teamId} onChange={event => setTeamId(event.target.value)}
-                    className="rounded border border-border bg-canvas p-2" />
-                </label>
-                <Button type="submit" disabled={busy}>Connect Vercel</Button>
-              </form>}
-          </section>)}
-      </Panel>
+    <PageHeading title="Settings" description="Manage your account, repositories, and deployment connections." />
+    <div className="grid max-w-5xl gap-4">
+      {settings.error && <ErrorState message={settings.error} retry={settings.refresh} />}
+      {signOutError && <ErrorState message={signOutError} />}
+      {settings.loading && !settings.data ? <LoadingState label="Loading settings" /> :
+        <>
+          {account && <Panel>
+            <PanelHeading title="Account" />
+            <div className="flex flex-wrap items-center gap-3 p-4 sm:p-5">
+              <span className="grid size-11 shrink-0 place-items-center rounded-2xl bg-[#eeebff] text-accent"><UserRound size={21} aria-hidden="true" /></span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-semibold">{account.name || "GitHub account"}</p>
+                {account.email && <p className="truncate text-sm text-muted">{account.email}</p>}
+              </div>
+              <Button size="sm" disabled={signingOut} onClick={() => void signOut()}><LogOut size={15} aria-hidden="true" /> {signingOut ? "Signing out…" : "Sign out"}</Button>
+            </div>
+          </Panel>}
+          {settings.data?.integrations.map(item => <Integration key={item.provider} item={item} refresh={settings.refresh} />)}
+        </>}
     </div>
   </>;
 }
 
-function message(error: unknown) {
-  return error instanceof ApiClientError ? error.message : "Unable to complete the request.";
+function Integration({ item, refresh }: { item: IntegrationStatus; refresh: () => Promise<void> }) {
+  const [pending, setPending] = useState<"sync" | "disconnect" | "connect" | "refresh" | null>(null);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const stopSync = useRef({ requested: false });
+  const github = item.provider === "github";
+  const name = github ? "GitHub" : "Vercel";
+  const Icon = github ? Github : Triangle;
+
+  useEffect(() => {
+    const stop = stopSync.current;
+    return () => { stop.requested = true; };
+  }, []);
+
+  async function perform(task: NonNullable<typeof pending>, operation: () => Promise<string | void>) {
+    setPending(task);
+    setError("");
+    setNotice("");
+    try {
+      const result = await operation();
+      if (result) setNotice(result);
+      if (task !== "refresh") await refresh();
+    } catch (cause) {
+      setNotice("");
+      setError(formatError(cause));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return <Panel id={item.provider} className="scroll-mt-20 p-4 sm:p-5">
+    <div className="flex flex-wrap items-start gap-3">
+      <span className={cn("grid size-11 shrink-0 place-items-center rounded-2xl", github ? "bg-[#eeebff] text-accent" : "bg-elevated text-foreground")}><Icon size={21} aria-hidden="true" /></span>
+      <div className="min-w-0 flex-1">
+        <h2 className="font-semibold tracking-tight">{name}</h2>
+        <p className="mt-1 text-sm text-muted">{github ? "Import repositories and sync activity." : "Track deployment history and production status."}</p>
+      </div>
+      <span className={cn("inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold", item.connected ? "bg-emerald-50 text-emerald-800" : "bg-elevated text-muted")}>
+        {item.connected && <Check size={13} aria-hidden="true" />}{item.connected ? "Connected" : "Disconnected"}
+      </span>
+    </div>
+    <div className="mt-4 border-t border-border pt-4">
+      {error && <div className="mb-3"><ErrorState message={error} /></div>}
+      {notice && <p role="status" className="mb-3 rounded-xl bg-indigo-50 px-3 py-2 text-sm text-indigo-900">{notice}</p>}
+      {item.sync_error && <p className="mb-3 rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-900">{item.sync_error} The last successful import is still available.</p>}
+      {item.connected ? <>
+        {item.last_synced_at && <p className="mb-3 text-sm text-muted">Last synced {shortDate(item.last_synced_at)}</p>}
+        {confirmDisconnect ? <div className="flex flex-wrap items-center gap-2 rounded-xl bg-rose-50 p-3">
+          <p className="mr-auto text-sm text-rose-900">Disconnect {name} and stop future syncs?</p>
+          <Button size="sm" onClick={() => setConfirmDisconnect(false)}>Cancel</Button>
+          <Button size="sm" variant="danger" disabled={Boolean(pending)} onClick={() => void perform("disconnect", async () => {
+            await api.disconnect(item.provider);
+            setConfirmDisconnect(false);
+            return `${name} disconnected.`;
+          })}>Disconnect</Button>
+        </div> : <div className="flex flex-wrap gap-2">
+          <Button variant="primary" disabled={Boolean(pending) || item.sync_state === "syncing"}
+            onClick={() => void perform("sync", async () => {
+              stopSync.current.requested = false;
+              let batch = 0;
+              let imported = 0;
+              let hasMore: boolean;
+              do {
+                batch++;
+                setNotice(`Syncing batch ${batch}. Keep this page open.`);
+                const { sync } = await api.sync(item.provider);
+                imported += sync.imported;
+                hasMore = sync.has_more;
+              } while (hasMore && !stopSync.current.requested);
+              const added = imported ? ` ${imported} new ${github ? "repositories" : "projects"} added.` : "";
+              return hasMore ? `Sync paused. Run it again to continue.${added}` : `Synchronization finished.${added}`;
+            })}>
+            <RefreshCw size={16} className={pending === "sync" ? "animate-spin" : undefined} aria-hidden="true" />
+            {pending === "sync" || item.sync_state === "syncing" ? "Syncing…" : github ? "Import and sync repositories" : "Sync deployments"}
+          </Button>
+          {pending === "sync" && <Button onClick={() => { stopSync.current.requested = true; setNotice("Will pause after the current batch."); }}>Pause after this batch</Button>}
+          <Button disabled={Boolean(pending)} onClick={() => void perform("refresh", refresh)}>Refresh status</Button>
+          <Button variant="ghost" disabled={Boolean(pending)} onClick={() => setConfirmDisconnect(true)}>Disconnect</Button>
+        </div>}
+      </> : github ? <a className={buttonStyles("primary")} href={api.signInUrl()}><Github size={17} aria-hidden="true" /> Connect GitHub</a> :
+        <form className="grid max-w-xl gap-3 sm:grid-cols-2" onSubmit={event => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const data = new FormData(form);
+          const token = String(data.get("token") ?? "").trim();
+          const team = String(data.get("team") ?? "").trim();
+          void perform("connect", async () => {
+            await api.saveVercel(token, team || undefined);
+            form.reset();
+            return "Vercel connected. Sync deployments to import your projects.";
+          });
+        }}>
+          <label className="grid gap-1.5 text-sm font-medium">Vercel access token<input name="token" required minLength={10} maxLength={500} type="password" autoComplete="off" className="field" /></label>
+          <label className="grid gap-1.5 text-sm font-medium">Team ID (optional)<input name="team" maxLength={100} className="field" /></label>
+          <div className="sm:col-span-2"><Button type="submit" variant="primary" disabled={Boolean(pending)}>{pending === "connect" ? "Connecting…" : "Connect Vercel"}</Button></div>
+        </form>}
+    </div>
+  </Panel>;
+}
+
+function formatError(cause: unknown) {
+  return cause instanceof Error ? cause.message : "Couldn’t complete the request.";
 }

@@ -375,6 +375,7 @@ struct Page {
     order: Option<String>,
     archived: Option<bool>,
     kind: Option<String>,
+    note_id: Option<Uuid>,
 }
 fn pagination(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
     (
@@ -671,7 +672,7 @@ async fn project_commits(
 ) -> Result<Json<Value>, ApiError> {
     ensure_project(&s, u.id, pid).await?;
     let (l, o) = pagination(p.limit, p.offset);
-    let rows=sqlx::query_as::<_,CommitRecord>("SELECT c.id,c.repository_id,c.sha,c.message,c.author_name,c.author_email,c.committed_at,c.html_url,c.additions,c.deletions FROM commits c JOIN github_repositories r ON r.id=c.repository_id WHERE c.user_id=$1 AND r.project_id=$2 ORDER BY c.committed_at DESC LIMIT $3 OFFSET $4").bind(u.id).bind(pid).bind(l).bind(o).fetch_all(&s.pool).await?;
+    let rows=sqlx::query_as::<_,CommitRecord>("SELECT c.id,c.repository_id,c.sha,c.message,c.author_name,c.author_email,c.committed_at,c.html_url,c.additions,c.deletions FROM commits c JOIN github_repositories r ON r.id=c.repository_id WHERE c.user_id=$1 AND r.project_id=$2 ORDER BY c.committed_at DESC,c.id DESC LIMIT $3 OFFSET $4").bind(u.id).bind(pid).bind(l).bind(o).fetch_all(&s.pool).await?;
     let total=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM commits c JOIN github_repositories r ON r.id=c.repository_id WHERE c.user_id=$1 AND r.project_id=$2").bind(u.id).bind(pid).fetch_one(&s.pool).await?;
     Ok(Json(
         json!({"data":rows,"meta":{"limit":l,"offset":o,"total":total}}),
@@ -685,7 +686,7 @@ async fn project_deployments(
 ) -> Result<Json<Value>, ApiError> {
     ensure_project(&s, u.id, pid).await?;
     let (l, o) = pagination(p.limit, p.offset);
-    let rows=sqlx::query("SELECT d.id,d.provider_deployment_id,d.state,d.target,d.url,d.source,d.commit_sha,d.commit_message,d.error_message,d.created_at_provider,d.ready_at,v.name AS project_name FROM deployments d JOIN vercel_projects v ON v.id=d.vercel_project_id WHERE d.user_id=$1 AND v.project_id=$2 ORDER BY d.created_at_provider DESC LIMIT $3 OFFSET $4").bind(u.id).bind(pid).bind(l).bind(o).fetch_all(&s.pool).await?;
+    let rows=sqlx::query("SELECT d.id,d.provider_deployment_id,d.state,d.target,d.url,d.source,d.commit_sha,d.commit_message,d.error_message,d.created_at_provider,d.ready_at,v.name AS project_name FROM deployments d JOIN vercel_projects v ON v.id=d.vercel_project_id WHERE d.user_id=$1 AND v.project_id=$2 ORDER BY d.created_at_provider DESC,d.id DESC LIMIT $3 OFFSET $4").bind(u.id).bind(pid).bind(l).bind(o).fetch_all(&s.pool).await?;
     let mut data = Vec::new();
     for r in rows {
         use sqlx::Row;
@@ -1000,7 +1001,7 @@ async fn list_notes(
 ) -> Result<Json<Value>, ApiError> {
     ensure_project(&s, u.id, pid).await?;
     let (l, o) = pagination(p.limit, p.offset);
-    let rows=sqlx::query_as::<_,Note>("SELECT id,project_id,title,content,note_type,created_at,updated_at FROM project_notes WHERE project_id=$1 AND user_id=$2 ORDER BY created_at DESC LIMIT $3 OFFSET $4").bind(pid).bind(u.id).bind(l).bind(o).fetch_all(&s.pool).await?;
+    let rows=sqlx::query_as::<_,Note>("SELECT id,project_id,title,content,note_type,created_at,updated_at FROM project_notes WHERE project_id=$1 AND user_id=$2 AND ($5::uuid IS NULL OR id=$5) ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4").bind(pid).bind(u.id).bind(l).bind(o).bind(p.note_id).fetch_all(&s.pool).await?;
     Ok(Json(json!({"data":rows,"meta":{"limit":l,"offset":o}})))
 }
 async fn create_note(
@@ -1114,7 +1115,7 @@ async fn search(
            FROM snippets WHERE user_id=$1 AND concat_ws(' ',title,description,content) ILIKE '%'||$2||'%'
            UNION ALL
            SELECT 'note',id,title,left(content,180),project_id,
-                  '/projects/'||project_id||'?tab=notes#note-'||id,updated_at
+                  '/projects/'||project_id||'?tab=notes&note='||id||'#note-'||id,updated_at
            FROM project_notes WHERE user_id=$1 AND concat_ws(' ',title,content) ILIKE '%'||$2||'%'
          ) hit ORDER BY ranked_at DESC,id LIMIT $3",
     ).bind(u.id).bind(q).bind(l).fetch_all(&s.pool).await?;
@@ -1283,11 +1284,169 @@ fn github_repo_endpoint(owner: &str, name: &str, resource: &str) -> Result<url::
     Ok(url)
 }
 
+const GITHUB_REPOSITORY_PAGE: usize = 100;
+const GITHUB_HISTORY_BATCH: usize = 8;
+
+#[derive(Debug, PartialEq, Eq)]
+struct RepositoryBatch {
+    page: usize,
+    in_page: usize,
+}
+impl RepositoryBatch {
+    fn from_offset(offset: Option<i64>) -> Self {
+        let offset = offset
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
+        Self {
+            page: offset / GITHUB_REPOSITORY_PAGE + 1,
+            in_page: offset % GITHUB_REPOSITORY_PAGE,
+        }
+    }
+
+    fn next_offset(&self, page_len: usize) -> Option<i64> {
+        let next = self
+            .in_page
+            .saturating_add(GITHUB_HISTORY_BATCH)
+            .min(page_len);
+        if next < page_len || page_len == GITHUB_REPOSITORY_PAGE {
+            i64::try_from((self.page - 1) * GITHUB_REPOSITORY_PAGE + next).ok()
+        } else {
+            None
+        }
+    }
+}
+
+struct GitHubRepository<'a> {
+    github_id: i64,
+    full_name: &'a str,
+    owner: &'a str,
+    name: &'a str,
+    project_id: Uuid,
+    repo_id: Uuid,
+    imported: bool,
+}
+
+async fn upsert_github_repository<'a>(
+    s: &AppState,
+    user: Uuid,
+    repo: &'a Value,
+) -> Result<Option<GitHubRepository<'a>>, ApiError> {
+    let Some(github_id) = repo.get("id").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let Some(full_name) = repo.get("full_name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let owner = repo
+        .pointer("/owner/login")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let name = repo.get("name").and_then(Value::as_str).unwrap_or("");
+    if owner.is_empty() || name.is_empty() {
+        return Ok(None);
+    }
+    let mut tx = s.pool.begin().await?;
+    let old = sqlx::query(
+        "SELECT id,project_id FROM github_repositories WHERE user_id=$1 AND github_id=$2",
+    )
+    .bind(user)
+    .bind(github_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let project_id = if let Some(r) = &old {
+        use sqlx::Row;
+        r.try_get::<Option<Uuid>, _>("project_id")?
+    } else {
+        None
+    }
+    .unwrap_or_else(Uuid::nil);
+    let project_id = if project_id == Uuid::nil() {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO projects(user_id,name,description) VALUES($1,$2,$3) RETURNING id",
+        )
+        .bind(user)
+        .bind(name)
+        .bind(repo.get("description").and_then(Value::as_str))
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        project_id
+    };
+    let visibility = if repo.get("visibility").and_then(Value::as_str) == Some("internal") {
+        "internal"
+    } else if repo.get("private").and_then(Value::as_bool) == Some(true) {
+        "private"
+    } else {
+        "public"
+    };
+    let topics = repo
+        .get("topics")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let repository_url = valid_github_url(repo.get("html_url").and_then(Value::as_str))
+        .unwrap_or_else(|| "https://github.com".to_string());
+    let repo_id=sqlx::query_scalar::<_,Uuid>("INSERT INTO github_repositories(user_id,project_id,github_id,owner,name,full_name,description,visibility,default_branch,primary_language,topics,html_url,created_at_provider,updated_at_provider,pushed_at,open_issues_count,last_synced_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now()) ON CONFLICT(user_id,github_id) DO UPDATE SET project_id=COALESCE(github_repositories.project_id,EXCLUDED.project_id),owner=EXCLUDED.owner,name=EXCLUDED.name,full_name=EXCLUDED.full_name,description=EXCLUDED.description,visibility=EXCLUDED.visibility,default_branch=EXCLUDED.default_branch,primary_language=EXCLUDED.primary_language,topics=EXCLUDED.topics,html_url=EXCLUDED.html_url,created_at_provider=EXCLUDED.created_at_provider,updated_at_provider=EXCLUDED.updated_at_provider,pushed_at=EXCLUDED.pushed_at,open_issues_count=EXCLUDED.open_issues_count,last_synced_at=now(),updated_at=now() RETURNING id")
+            .bind(user).bind(project_id).bind(github_id).bind(owner).bind(name).bind(full_name).bind(repo.get("description").and_then(Value::as_str)).bind(visibility)
+            .bind(repo.get("default_branch").and_then(Value::as_str)).bind(repo.get("language").and_then(Value::as_str)).bind(topics)
+            .bind(repository_url).bind(parse_dt(repo.get("created_at"))).bind(parse_dt(repo.get("updated_at"))).bind(parse_dt(repo.get("pushed_at"))).bind(repo.get("open_issues_count").and_then(Value::as_i64).unwrap_or(0) as i32).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some(GitHubRepository {
+        github_id,
+        full_name,
+        owner,
+        name,
+        project_id,
+        repo_id,
+        imported: old.is_none(),
+    }))
+}
+
+async fn import_github_catalog<'a>(
+    s: &AppState,
+    user: Uuid,
+    array: &'a [Value],
+    batch: &RepositoryBatch,
+    report: &mut SyncReport,
+) -> Result<Vec<(&'a Value, GitHubRepository<'a>)>, ApiError> {
+    let history_end = batch.in_page.saturating_add(GITHUB_HISTORY_BATCH);
+    let catalog_end = if batch.in_page == 0 {
+        array.len()
+    } else {
+        history_end
+    };
+    let mut history = Vec::new();
+    // Store the full repository page before making any per-repository provider requests.
+    for (index, repo) in array
+        .iter()
+        .enumerate()
+        .take(catalog_end)
+        .skip(batch.in_page)
+    {
+        let Some(saved) = upsert_github_repository(s, user, repo).await? else {
+            continue;
+        };
+        if saved.imported {
+            report.imported += 1;
+        } else {
+            report.updated += 1;
+        }
+        if index < history_end {
+            history.push((repo, saved));
+        }
+    }
+    Ok(history)
+}
+
 async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<SyncReport, ApiError> {
-    const PAGE_SIZE: usize = 8;
-    let page = sync_cursor(s, user, "github").await?.unwrap_or(1);
+    let batch = RepositoryBatch::from_offset(sync_cursor(s, user, "github").await?);
+    // GitHub's default affiliations include owner, collaborator, and organization_member.
     let url = format!(
-        "https://api.github.com/user/repos?per_page={PAGE_SIZE}&page={page}&sort=full_name&direction=asc&affiliation=owner,collaborator,organization"
+        "https://api.github.com/user/repos?per_page={GITHUB_REPOSITORY_PAGE}&page={}&sort=full_name&direction=asc&visibility=all",
+        batch.page,
     );
     let repos = provider_json(
         s.http
@@ -1300,81 +1459,29 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
     let array = repos
         .as_array()
         .ok_or_else(|| ApiError::Provider("Unexpected GitHub response".into()))?;
+    let next_cursor = batch.next_offset(array.len());
     let mut report = SyncReport {
         provider: "github",
         imported: 0,
         updated: 0,
         activities: 0,
-        has_more: array.len() == PAGE_SIZE,
-        next_cursor: (array.len() == PAGE_SIZE).then_some(page + 1),
+        has_more: next_cursor.is_some(),
+        next_cursor,
     };
-    for repo in array {
-        let Some(github_id) = repo.get("id").and_then(Value::as_i64) else {
-            continue;
-        };
-        let Some(full_name) = repo.get("full_name").and_then(Value::as_str) else {
-            continue;
-        };
-        let owner = repo
-            .pointer("/owner/login")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let name = repo.get("name").and_then(Value::as_str).unwrap_or("");
-        if owner.is_empty() || name.is_empty() {
-            continue;
-        }
-        let mut tx = s.pool.begin().await?;
-        let old = sqlx::query(
-            "SELECT id,project_id FROM github_repositories WHERE user_id=$1 AND github_id=$2",
-        )
-        .bind(user)
-        .bind(github_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let project_id = if let Some(r) = &old {
-            use sqlx::Row;
-            r.try_get::<Option<Uuid>, _>("project_id")?
-        } else {
-            None
-        }
-        .unwrap_or_else(Uuid::nil);
-        let project_id = if project_id == Uuid::nil() {
-            sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO projects(user_id,name,description) VALUES($1,$2,$3) RETURNING id",
-            )
-            .bind(user)
-            .bind(name)
-            .bind(repo.get("description").and_then(Value::as_str))
-            .fetch_one(&mut *tx)
-            .await?
-        } else {
-            project_id
-        };
-        let visibility = if repo.get("private").and_then(Value::as_bool) == Some(true) {
-            "private"
-        } else {
-            "public"
-        };
-        let topics = repo
-            .get("topics")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect::<Vec<_>>();
-        let repository_url = valid_github_url(repo.get("html_url").and_then(Value::as_str))
-            .unwrap_or_else(|| "https://github.com".to_string());
-        let repo_id=sqlx::query_scalar::<_,Uuid>("INSERT INTO github_repositories(user_id,project_id,github_id,owner,name,full_name,description,visibility,default_branch,primary_language,topics,html_url,created_at_provider,updated_at_provider,pushed_at,open_issues_count,last_synced_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now()) ON CONFLICT(user_id,github_id) DO UPDATE SET project_id=COALESCE(github_repositories.project_id,EXCLUDED.project_id),owner=EXCLUDED.owner,name=EXCLUDED.name,full_name=EXCLUDED.full_name,description=EXCLUDED.description,visibility=EXCLUDED.visibility,default_branch=EXCLUDED.default_branch,primary_language=EXCLUDED.primary_language,topics=EXCLUDED.topics,html_url=EXCLUDED.html_url,created_at_provider=EXCLUDED.created_at_provider,updated_at_provider=EXCLUDED.updated_at_provider,pushed_at=EXCLUDED.pushed_at,open_issues_count=EXCLUDED.open_issues_count,last_synced_at=now(),updated_at=now() RETURNING id")
-            .bind(user).bind(project_id).bind(github_id).bind(owner).bind(name).bind(full_name).bind(repo.get("description").and_then(Value::as_str)).bind(visibility)
-            .bind(repo.get("default_branch").and_then(Value::as_str)).bind(repo.get("language").and_then(Value::as_str)).bind(topics)
-            .bind(repository_url).bind(parse_dt(repo.get("created_at"))).bind(parse_dt(repo.get("updated_at"))).bind(parse_dt(repo.get("pushed_at"))).bind(repo.get("open_issues_count").and_then(Value::as_i64).unwrap_or(0) as i32).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        if old.is_some() {
-            report.updated += 1
-        } else {
-            report.imported += 1
-        }
+    let history = import_github_catalog(s, user, array, &batch, &mut report).await?;
+    for (
+        repo,
+        GitHubRepository {
+            github_id,
+            full_name,
+            owner,
+            name,
+            project_id,
+            repo_id,
+            ..
+        },
+    ) in history
+    {
         let last = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
             "SELECT max(committed_at) FROM commits WHERE repository_id=$1 AND user_id=$2",
         )
@@ -1427,8 +1534,10 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
             }
             tx.commit().await?;
         }
-        if repo.get("has_issues").and_then(Value::as_bool) != Some(false) {
-            let mut issues_url = github_repo_endpoint(owner, name, "issues")?;
+        {
+            let issues_enabled = repo.get("has_issues").and_then(Value::as_bool) != Some(false);
+            let resource = if issues_enabled { "issues" } else { "pulls" };
+            let mut issues_url = github_repo_endpoint(owner, name, resource)?;
             issues_url.query_pairs_mut().extend_pairs([
                 ("state", "all"),
                 ("per_page", "20"),
@@ -1439,14 +1548,15 @@ async fn sync_github_inner(s: &AppState, user: Uuid, token: &str) -> Result<Sync
                 s.http
                     .get(issues_url)
                     .bearer_auth(token)
-                    .header("Accept", "application/vnd.github+json"),
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28"),
             )
             .await?;
             for issue in issues.as_array().into_iter().flatten() {
                 let Some(number) = issue.get("number").and_then(Value::as_i64) else {
                     continue;
                 };
-                let is_pr = issue.get("pull_request").is_some();
+                let is_pr = !issues_enabled || issue.get("pull_request").is_some();
                 let ty = if is_pr { "pull_request" } else { "issue" };
                 let title = issue.get("title").and_then(Value::as_str).unwrap_or(ty);
                 let Some(at) = parse_dt(issue.get("updated_at")) else {
@@ -1471,6 +1581,29 @@ async fn sync_vercel(
     finish_sync(&s, job, &result).await?;
     result.map(|report| Json(json!({"data":{"sync":report,"status":"succeeded"}})))
 }
+fn vercel_github_repo(project: &Value) -> Option<String> {
+    let link = project.get("link")?;
+    if link
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "github")
+    {
+        return None;
+    }
+    let repo = link
+        .get("repo")?
+        .as_str()
+        .or_else(|| link.pointer("/repo/name").and_then(Value::as_str))?;
+    if repo.contains('/') {
+        return Some(repo.to_string());
+    }
+    let owner = link
+        .get("org")
+        .or_else(|| link.pointer("/repo/org"))
+        .and_then(Value::as_str)?;
+    Some(format!("{owner}/{repo}"))
+}
+
 async fn sync_vercel_inner(
     s: &AppState,
     user: Uuid,
@@ -1482,7 +1615,8 @@ async fn sync_vercel_inner(
         url.push_str("&teamId=");
         url.push_str(&url::form_urlencoded::byte_serialize(team.as_bytes()).collect::<String>());
     }
-    if let Some(cursor) = sync_cursor(s, user, "vercel").await? {
+    let cursor = sync_cursor(s, user, "vercel").await?;
+    if let Some(cursor) = cursor {
         url.push_str(&format!("&until={cursor}"));
     }
     let body = provider_json(s.http.get(url).bearer_auth(token)).await?;
@@ -1490,7 +1624,14 @@ async fn sync_vercel_inner(
         .get("projects")
         .and_then(Value::as_array)
         .ok_or_else(|| ApiError::Provider("Unexpected Vercel response".into()))?;
-    let next_cursor = body.pointer("/pagination/next").and_then(Value::as_i64);
+    let next_cursor = body
+        .pointer("/pagination/next")
+        .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()));
+    if next_cursor.is_some() && next_cursor == cursor {
+        return Err(ApiError::Provider(
+            "Vercel returned a repeated pagination cursor".into(),
+        ));
+    }
     let mut report = SyncReport {
         provider: "vercel",
         imported: 0,
@@ -1499,23 +1640,17 @@ async fn sync_vercel_inner(
         has_more: next_cursor.is_some(),
         next_cursor,
     };
+    let mut imported_projects = Vec::new();
     for p in projects {
         let Some(pid) = p.get("id").and_then(Value::as_str) else {
             continue;
         };
         let name = p.get("name").and_then(Value::as_str).unwrap_or("");
-        let git_repo = p
-            .pointer("/link/repo/name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let repo_owner = p.pointer("/link/repo/org").and_then(Value::as_str);
-        let project_id = if let Some(repo) = &git_repo {
-            let full = if let Some(owner) = repo_owner {
-                format!("{owner}/{repo}")
-            } else {
-                repo.clone()
-            };
-            sqlx::query_scalar::<_,Option<Uuid>>("SELECT project_id FROM github_repositories WHERE user_id=$1 AND lower(full_name)=lower($2) ORDER BY id LIMIT 1").bind(user).bind(&full).fetch_optional(&s.pool).await?.flatten()
+        let git_repo = vercel_github_repo(p);
+        let project_id = if let Some(full_name) = &git_repo {
+            sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT project_id FROM github_repositories WHERE user_id=$1 AND lower(full_name)=lower($2) ORDER BY id LIMIT 1"
+            ).bind(user).bind(full_name).fetch_optional(&s.pool).await?.flatten()
         } else {
             None
         };
@@ -1536,6 +1671,9 @@ async fn sync_vercel_inner(
         } else {
             report.imported += 1
         }
+        imported_projects.push((pid, name, internal, project_id));
+    }
+    for (pid, name, internal, project_id) in imported_projects {
         let mut dep_url = format!(
             "https://api.vercel.com/v6/deployments?projectId={}&limit=30",
             url::form_urlencoded::byte_serialize(pid.as_bytes()).collect::<String>()
@@ -1696,7 +1834,8 @@ async fn begin_sync(s: &AppState, user: Uuid, provider: &str) -> Result<Uuid, Ap
 }
 async fn sync_cursor(s: &AppState, user: Uuid, provider: &str) -> Result<Option<i64>, ApiError> {
     Ok(sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT (cursor->>'next_page')::bigint FROM integration_settings WHERE user_id=$1 AND provider=$2",
+        "SELECT (cursor->>(CASE WHEN provider='github' THEN 'repository_offset' ELSE 'next_page' END))::bigint
+         FROM integration_settings WHERE user_id=$1 AND provider=$2",
     ).bind(user).bind(provider).fetch_optional(&s.pool).await?.flatten())
 }
 
@@ -1726,7 +1865,7 @@ async fn finish_sync(
          )
          UPDATE integration_settings AS i SET status=$2,last_error=$3,updated_at=now(),
            last_sync_at=CASE WHEN $2='succeeded' THEN now() ELSE i.last_sync_at END,
-           cursor=CASE WHEN $2='succeeded' THEN jsonb_build_object('next_page',$4::bigint) ELSE i.cursor END
+           cursor=CASE WHEN $2='succeeded' THEN jsonb_build_object(CASE WHEN i.provider='github' THEN 'repository_offset' ELSE 'next_page' END,$4::bigint) ELSE i.cursor END
          FROM completed c WHERE i.user_id=c.user_id AND i.provider=c.provider
            AND i.status='syncing' AND i.access_token_ciphertext IS NOT NULL",
     )
@@ -1792,6 +1931,96 @@ async fn cron_sync(
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn github_history_continuation_finishes_all_34_repositories() {
+        let mut cursor = None;
+        for expected in [Some(8), Some(16), Some(24), Some(32), None] {
+            let batch = RepositoryBatch::from_offset(cursor);
+            assert_eq!(batch.page, 1);
+            cursor = batch.next_offset(34);
+            assert_eq!(cursor, expected);
+        }
+        let boundary = RepositoryBatch::from_offset(Some(96));
+        assert_eq!(boundary.next_offset(100), Some(100));
+        assert_eq!(
+            RepositoryBatch::from_offset(Some(100)),
+            RepositoryBatch {
+                page: 2,
+                in_page: 0
+            }
+        );
+        assert_eq!(RepositoryBatch::from_offset(Some(100)).next_offset(0), None);
+    }
+
+    #[test]
+    fn vercel_mapping_understands_github_links() {
+        let current = json!({"link": {"type":"github","org":"octocat","repo":"hello"}});
+        let nested = json!({"link": {"repo":{"name":"hello","org":"octocat"}}});
+        let external = json!({"link": {"type":"gitlab","org":"octocat","repo":"hello"}});
+        assert_eq!(
+            vercel_github_repo(&current).as_deref(),
+            Some("octocat/hello")
+        );
+        assert_eq!(
+            vercel_github_repo(&nested).as_deref(),
+            Some("octocat/hello")
+        );
+        assert_eq!(vercel_github_repo(&external), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL and backend environment variables"]
+    async fn github_first_batch_stores_34_repositories_before_history() {
+        let s = AppState::connect(Config::from_env().unwrap())
+            .await
+            .unwrap();
+        let user = Uuid::new_v4();
+        sqlx::query("INSERT INTO users(id) VALUES($1)")
+            .bind(user)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let catalog: Vec<_> = (1..=34)
+            .map(|id| {
+                json!({
+                    "id": id, "owner": {"login":"qa"}, "name": format!("repo-{id}"),
+                    "full_name": format!("qa/repo-{id}"), "visibility": "private",
+                })
+            })
+            .collect();
+        let initial = RepositoryBatch::from_offset(None);
+        let new_report = || SyncReport {
+            provider: "github",
+            imported: 0,
+            updated: 0,
+            activities: 0,
+            has_more: true,
+            next_cursor: initial.next_offset(catalog.len()),
+        };
+        let mut report = new_report();
+        let history = import_github_catalog(&s, user, &catalog, &initial, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 8);
+        assert_eq!(report.imported, 34);
+        let mut retry = new_report();
+        import_github_catalog(&s, user, &catalog, &initial, &mut retry)
+            .await
+            .unwrap();
+        assert_eq!(retry.imported, 0);
+        let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projects WHERE user_id=$1")
+            .bind(user)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 34);
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL and backend environment variables"]

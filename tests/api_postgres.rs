@@ -171,6 +171,21 @@ async fn owned_workflows_and_migrations() {
     )
     .await;
     let note_path = format!("/api/v1/notes/{}", note["data"]["id"].as_str().unwrap());
+    let filtered_notes = format!(
+        "{notes}?note_id={}&limit=1",
+        note["data"]["id"].as_str().unwrap()
+    );
+    let selected_note = request(&router, "GET", &filtered_notes, auth, Value::Null, 200).await;
+    assert_eq!(selected_note["data"][0]["id"], note["data"]["id"]);
+    request(
+        &router,
+        "GET",
+        &filtered_notes,
+        Some(&other),
+        Value::Null,
+        404,
+    )
+    .await;
     request(
         &router,
         "PUT",

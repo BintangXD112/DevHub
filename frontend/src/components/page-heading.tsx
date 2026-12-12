@@ -1,2 +1,10 @@
 import type { ReactNode } from "react";
-export function PageHeading({ eyebrow, title, description, action }: { eyebrow?: string; title: string; description: string; action?: ReactNode }) { return <div className="mb-6 flex flex-wrap items-end justify-between gap-3"><div>{eyebrow && <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-[.15em] text-blue-300">{eyebrow}</p>}<h1 className="text-2xl font-semibold tracking-tight">{title}</h1><p className="mt-1.5 text-sm text-muted">{description}</p></div>{action}</div>; }
+
+export function PageHeading({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
+  return <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+    <div className="min-w-0"><h1 className="text-[clamp(2rem,5vw,2.65rem)] leading-[1.1] font-bold tracking-[-.045em] [overflow-wrap:anywhere]">{title}</h1>
+      {description && <p className="mt-2 max-w-xl text-sm leading-relaxed text-muted sm:text-base">{description}</p>}
+    </div>
+    {action}
+  </div>;
+}

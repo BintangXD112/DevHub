@@ -41,7 +41,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const total = num(meta.total);
     const offset = num(meta.offset) ?? 0;
     const limit = num(meta.limit);
-    const hasNext = total === null ? limit !== null && payload.data.length === limit : offset + payload.data.length < total;
+    const hasNext = payload.data.length > 0 && (total === null
+      ? limit !== null && payload.data.length === limit
+      : offset + payload.data.length < total);
     const next = hasNext ? String(offset + payload.data.length) : null;
     return { items: payload.data, total: total ?? undefined, next_cursor: next } as T;
   }
@@ -96,7 +98,8 @@ function toDeployment(value: unknown): Deployment {
   const projectId = str(row.project_id);
   return { id: str(row.id), state: (allowed.includes(state) ? state : "unknown") as Deployment["state"], environment: str(row.target) || null,
     branch: str(row.source) || null, commit_sha: str(row.commit_sha) || null, url: str(row.url) || null, created_at: str(row.created_at),
-    duration_seconds: null, project: projectId ? { id: projectId, name: str(row.project_name, "Project") } : null };
+    duration_seconds: null, project_name: str(row.project_name) || null,
+    project: projectId ? { id: projectId, name: str(row.project_name, "Project") } : null };
 }
 
 function toSnippet(value: unknown, tagValues?: unknown): Snippet {
@@ -146,8 +149,8 @@ export const api = {
     const page = await request<Paginated<unknown>>(`/projects/${encodeURIComponent(id)}/deployments${query(params)}`);
     return { ...page, items: page.items.map(toDeployment) };
   },
-  projectNotes: async (id: string) => {
-    const page = await request<Paginated<unknown>>(`/projects/${encodeURIComponent(id)}/notes${query({ limit: 100 })}`);
+  projectNotes: async (id: string, params: Record<string, string | number | undefined> = {}) => {
+    const page = await request<Paginated<unknown>>(`/projects/${encodeURIComponent(id)}/notes${query(params)}`);
     return { ...page, items: page.items.map(value => toNote(value, id)) };
   },
   createNote: async (id: string, body: Pick<ProjectNote, "title" | "body">) => toNote(await request<unknown>(`/projects/${encodeURIComponent(id)}/notes`, { method: "POST", body: JSON.stringify({ title: body.title, content: body.body, note_type: "note" }) }), id),
@@ -183,8 +186,8 @@ export const api = {
   updateSnippetFlags: (id: string, flags: Partial<Pick<Snippet, "favorite" | "pinned">>) =>
     request<void>(`/snippets/${encodeURIComponent(id)}/flags`, { method: "PATCH", body: JSON.stringify(flags) }),
   deleteSnippet: (id: string) => request<void>(`/snippets/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  snippetVersions: async (id: string) => {
-    const page = await request<Paginated<unknown>>(`/snippets/${encodeURIComponent(id)}/versions`);
+  snippetVersions: async (id: string, params: Record<string, string | number | undefined> = {}) => {
+    const page = await request<Paginated<unknown>>(`/snippets/${encodeURIComponent(id)}/versions${query(params)}`);
     return { ...page, items: page.items.map(value => { const row = isRecord(value) ? value : {}; const version = num(row.version) ?? 0; return { id: String(version), version, code: str(row.content ?? row.code), created_at: str(row.created_at) }; }) as SnippetVersion[] };
   },
   integrations: async (): Promise<IntegrationStatus[]> => {
@@ -199,7 +202,7 @@ export const api = {
   search: async (term: string) => { const result = await request<{ items: unknown[] }>(`/search${query({ q: term })}`); return result.items.map(value => { const row = isRecord(value) ? value : {}; const href = str(row.href); const projectId = str(row.project_id) || href.match(/^\/projects\/([0-9a-f-]{36})/)?.[1]; return { type: str(row.type, "project") as SearchResult["type"], id: str(row.id), title: str(row.title), subtitle: str(row.description) || undefined, project_id: projectId }; }); },
   signInUrl: () => "/api/v1/auth/github",
   logout: () => request<void>("/auth/logout", { method: "POST" }),
-  sync: (provider: "github" | "vercel") => request<{ sync: { has_more: boolean } }>(`/sync/${provider}`, { method: "POST" }),
+  sync: (provider: "github" | "vercel") => request<{ sync: { has_more: boolean; imported: number } }>(`/sync/${provider}`, { method: "POST" }),
   saveVercel: (access_token: string, team_id?: string) =>
     request("/integrations/vercel", { method: "PUT", body: JSON.stringify({ access_token, team_id }) }),
   disconnect: (provider: "github" | "vercel") => request(`/integrations/${provider}`, { method: "DELETE" }),
@@ -208,7 +211,8 @@ export const api = {
     method: "PUT", body: JSON.stringify({ title, content, note_type: "note" }),
   }),
   deleteNote: (id: string) => request<void>(`/notes/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  vercelProjects: () => request<Paginated<{ provider_project_id: string; name: string; project_id: string | null }>>("/integrations/vercel/projects?limit=100"),
+  vercelProjects: (params: Record<string, string | number | undefined> = {}) =>
+    request<Paginated<{ provider_project_id: string; name: string; project_id: string | null }>>(`/integrations/vercel/projects${query(params)}`),
   mapVercelProject: (id: string, vercel_project_id: string) => request(`/projects/${encodeURIComponent(id)}/vercel`, {
     method: "PUT", body: JSON.stringify({ vercel_project_id }),
   }),

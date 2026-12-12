@@ -19,6 +19,7 @@ export interface Deployment {
   id: string; state: DeploymentState; environment?: string | null; branch?: string | null;
   commit_sha?: string | null; url?: string | null; created_at: string; duration_seconds?: number | null;
   project?: Pick<Project, "id" | "name"> | null;
+  project_name?: string | null;
 }
 export interface Tag { id: string; name: string; color?: string | null; }
 export interface SnippetVersion { id: string; version: number; code: string; created_at: string; }

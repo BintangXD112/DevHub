@@ -1,23 +1,109 @@
 "use client";
 
+import { ArrowUpRight, FolderGit2, GitBranch, Github, LockKeyhole, Search, SlidersHorizontal } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import { Boxes, ExternalLink, Filter, GitBranch, Github, Search, ShieldCheck } from "lucide-react";
-import { api, ApiClientError } from "@/lib/api/client";
-import type { Project } from "@/lib/api/types";
-import { timeAgo } from "@/lib/utils";
-import { Button, EmptyState, ErrorState, Panel, Skeleton } from "@/components/ui";
+import { useCallback, useState } from "react";
 import { PageHeading } from "@/components/page-heading";
+import { Button, EmptyState, ErrorState, LinkButton, LoadingState, Panel } from "@/components/ui";
+import { DeploymentStatus, ProjectStatus } from "@/components/workspace-status";
+import { api } from "@/lib/api/client";
+import type { Project } from "@/lib/api/types";
+import { collectPages } from "@/lib/pagination";
+import { useResource } from "@/lib/use-resource";
+import { timeAgo } from "@/lib/utils";
 
-const className: Record<string, string> = { very_active: "bg-emerald-400/10 text-emerald-300", active: "bg-blue-400/10 text-blue-300", idle: "bg-amber-400/10 text-amber-300", dormant: "bg-zinc-500/15 text-zinc-400" };
-const classLabel: Record<string, string> = { very_active: "Very active", active: "Active", idle: "Idle", dormant: "Dormant" };
 export default function ProjectsPage() {
-  const [projects, setProjects] = useState<Project[]>([]), [loading, setLoading] = useState(true), [error, setError] = useState(""), [search, setSearch] = useState(""), [activity, setActivity] = useState("all"), [language, setLanguage] = useState("all"), [state, setState] = useState("all"), [sort, setSort] = useState("recent");
-  const load = useCallback(async () => { setLoading(true); setError(""); try { const data = await api.projects({ limit: 100, sort: sort === "name" ? "name" : "updated_at", order: sort === "oldest" ? "asc" : sort === "name" ? "asc" : "desc" }); setProjects(data.items); } catch (e) { setError(e instanceof ApiClientError ? e.message : "Unable to load projects."); } finally { setLoading(false); } }, [sort]);
-  useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
-  const languages = Array.from(new Set(projects.map(p => p.language).filter((x): x is string => Boolean(x)))).sort();
-  const normalizedSearch = search.trim().toLocaleLowerCase();
-  const filteredProjects = projects.filter(project => (!normalizedSearch || `${project.name} ${project.full_name} ${project.description ?? ""}`.toLocaleLowerCase().includes(normalizedSearch)) && (activity === "all" || project.activity_class === activity) && (language === "all" || project.language === language) && (state === "all" || project.production_state === state));
-  return <><PageHeading eyebrow="Workspace" title="Projects" description="Repository activity and deployment health at a glance." action={<Link href="/settings"><Button><Github size={14}/> Import from GitHub</Button></Link>}/><div className="mb-4 flex flex-wrap gap-2"><label className="relative min-w-[180px] flex-1 sm:max-w-xs"><Search className="absolute left-2.5 top-2.5 text-faint" size={15}/><input aria-label="Search projects" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Find a repository..." className="h-9 w-full rounded-md border border-border bg-surface pl-8 pr-3 text-xs outline-none placeholder:text-faint focus:border-blue-400/50"/></label><label className="flex h-9 items-center gap-2 rounded-md border border-border bg-surface px-2.5 text-xs text-muted"><Filter size={13}/><select aria-label="Filter by activity" value={activity} onChange={e=>setActivity(e.target.value)} className="bg-transparent outline-none"><option value="all">All activity</option><option value="very_active">Very active</option><option value="active">Active</option><option value="idle">Idle</option><option value="dormant">Dormant</option></select></label><select aria-label="Filter by language" value={language} onChange={e=>setLanguage(e.target.value)} className="h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-muted outline-none"><option value="all">All languages</option>{languages.map(l=><option key={l}>{l}</option>)}</select><select aria-label="Filter by deployment state" value={state} onChange={e=>setState(e.target.value)} className="h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-muted outline-none"><option value="all">All deployments</option><option value="ready">Ready</option><option value="building">Building</option><option value="error">Error</option><option value="canceled">Canceled</option></select><select aria-label="Sort projects" value={sort} onChange={e=>setSort(e.target.value)} className="h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-muted outline-none"><option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="oldest">Oldest update</option></select></div>
-    {error ? <ErrorState message={error} retry={load}/> : loading ? <div className="grid gap-3 md:grid-cols-2">{[0,1,2,3].map(x=><Skeleton key={x} className="h-36"/> )}</div> : projects.length ? <><p className="mb-2 text-[11px] text-faint">{filteredProjects.length} {filteredProjects.length===1?"repository":"repositories"}</p><div className="grid gap-3 md:grid-cols-2">{filteredProjects.map(project=><Link href={`/projects/${encodeURIComponent(project.id)}`} key={project.id} className="group rounded-lg border border-border bg-surface p-4 transition-colors hover:border-[#3a4350] hover:bg-[#171b21]"><div className="flex items-start gap-3"><div className="grid size-8 shrink-0 place-items-center rounded-md border border-border bg-elevated text-muted"><Boxes size={16}/></div><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><h2 className="truncate text-sm font-semibold group-hover:text-blue-200">{project.name}</h2>{project.activity_class && <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${className[project.activity_class]}`}>{classLabel[project.activity_class]}</span>}</div><p className="mt-1 truncate text-[11px] text-faint">{project.full_name??project.name}</p></div><span className="flex items-center gap-1 text-[10px] text-faint"><ShieldCheck size={13}/>{project.visibility??"Visibility unknown"}</span></div><p className="mt-3 line-clamp-2 min-h-8 text-xs leading-4 text-muted">{project.description || "No repository description."}</p><div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border pt-3 text-[10px] text-faint"><span>{project.language ?? "Language unknown"}</span><span className="flex items-center gap-1"><GitBranch size={12}/>{project.default_branch ?? "default branch"}</span><span className="ml-auto">{timeAgo(project.last_activity_at)}</span><span className="flex items-center gap-1"><span className={`size-1.5 rounded-full ${project.production_state === "ready" ? "bg-emerald-400" : project.production_state === "error" ? "bg-red-400" : project.production_state === "building" ? "bg-amber-400" : "bg-zinc-600"}`}/>{project.production_state ? project.production_state : project.vercel_connected === undefined ? "Vercel status unknown" : project.vercel_connected ? "No deployment" : "Vercel not linked"}</span></div>{project.activity_score != null && <div className="mt-3 h-1 overflow-hidden rounded-full bg-elevated"><div className="h-full rounded-full bg-blue-400/70" style={{width:`${Math.min(100, Math.max(0, project.activity_score))}%`}}/></div>}{project.html_url && <div className="sr-only"><ExternalLink/></div>}</Link>)}</div></> : <Panel><EmptyState icon={<Boxes size={24}/>} title="No repositories found" description={search || activity !== "all" || language !== "all" || state !== "all" ? "Try adjusting your search or filters." : "Connect GitHub and import the repositories you want to track here."} action={search || activity !== "all" ? <Button size="sm" onClick={()=>{setSearch("");setActivity("all");setLanguage("all");setState("all");}}>Clear filters</Button> : <Link href="/settings"><Button size="sm">Connect GitHub</Button></Link>}/></Panel>}</>;
+  const [search, setSearch] = useState("");
+  const [activity, setActivity] = useState("");
+  const [language, setLanguage] = useState("");
+  const [deployment, setDeployment] = useState("");
+  const [sort, setSort] = useState("recent");
+  const [showFilters, setShowFilters] = useState(false);
+  const load = useCallback(() => {
+    const options = { limit: 100, sort: sort === "name" ? "name" : "updated_at", order: sort === "recent" ? "desc" : "asc" };
+    return collectPages(offset => api.projects({ ...options, offset }));
+  }, [sort]);
+  const projects = useResource(load, "Couldn’t load projects.");
+  const all = projects.data ?? [];
+  const languages = [...new Set(all.flatMap(item => item.language ? [item.language] : []))].sort();
+  const filters = Number(Boolean(activity)) + Number(Boolean(language)) + Number(Boolean(deployment));
+  const q = search.trim().toLowerCase();
+  const items = all.filter(project =>
+    (!q || [project.full_name, project.name, project.description].some(value => value?.toLowerCase().includes(q)))
+    && (!activity || project.activity_class === activity)
+    && (!language || project.language === language)
+    && (!deployment || project.production_state === deployment)
+  );
+
+  function clearFilters() {
+    setSearch("");
+    setActivity("");
+    setLanguage("");
+    setDeployment("");
+  }
+
+  return <>
+    <PageHeading title="Projects" description="Browse your repositories and see what changed recently."
+      action={<LinkButton href="/settings#github" variant="primary"><Github size={17} aria-hidden="true" /> Import from GitHub</LinkButton>} />
+    <Panel className="mb-4 space-y-3 p-4">
+      <div className="flex flex-wrap gap-2">
+        <label className="relative min-w-[12rem] flex-1">
+          <Search size={17} aria-hidden="true" className="absolute top-3 left-3 text-faint" />
+          <input type="search" className="field pl-9" aria-label="Search projects" placeholder="Search repositories" value={search} onChange={event => setSearch(event.target.value)} />
+        </label>
+        <select aria-label="Sort projects" className="field w-auto flex-1 sm:flex-none" value={sort} onChange={event => setSort(event.target.value)}>
+          <option value="recent">Recently updated</option><option value="name">Name A–Z</option><option value="oldest">Oldest update</option>
+        </select>
+        <Button aria-expanded={showFilters} aria-controls="project-filters" onClick={() => setShowFilters(value => !value)}>
+          <SlidersHorizontal size={16} aria-hidden="true" /> Filters{filters > 0 && <span className="rounded bg-[#eeebff] px-1.5 text-accent">{filters}</span>}
+        </Button>
+      </div>
+      <div id="project-filters" hidden={!showFilters}>
+        <div className="grid gap-2 sm:grid-cols-3">
+          <select className="field" aria-label="Filter by activity" value={activity} onChange={event => setActivity(event.target.value)}>
+            <option value="">All activity levels</option><option value="very_active">Very active</option><option value="active">Active</option><option value="idle">Idle</option><option value="dormant">Dormant</option>
+          </select>
+          <select className="field" aria-label="Filter by language" value={language} onChange={event => setLanguage(event.target.value)}>
+            <option value="">All languages</option>{languages.map(value => <option key={value}>{value}</option>)}
+          </select>
+          <select className="field" aria-label="Filter by deployment state" value={deployment} onChange={event => setDeployment(event.target.value)}>
+            <option value="">All deployment states</option><option value="ready">Ready</option><option value="building">Building</option><option value="error">Failed</option><option value="canceled">Canceled</option><option value="queued">Queued</option>
+          </select>
+        </div>
+      </div>
+    </Panel>
+    {projects.error ? <ErrorState message={projects.error} retry={projects.refresh} /> :
+      projects.loading ? <LoadingState label="Loading repositories" /> :
+      !items.length ? <Panel><EmptyState icon={<FolderGit2 size={22} />} title={q || filters ? "No matching repositories" : "No repositories yet"}
+        description={q || filters ? "Try a different search or clear your filters." : "Import repositories from GitHub to start tracking your projects."}
+        action={q || filters ? <Button onClick={clearFilters}>Clear filters</Button> : <LinkButton href="/settings#github" variant="primary">Import from GitHub</LinkButton>} /></Panel> :
+      <>
+        <div className="mb-3 flex min-h-8 items-center justify-between text-sm text-muted">
+          <p role="status">{items.length.toLocaleString()} {items.length === 1 ? "repository" : "repositories"}</p>
+          {(Boolean(q) || filters > 0) && <Button variant="ghost" size="sm" onClick={clearFilters}>Clear filters</Button>}
+        </div>
+        <ul className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-3">{items.map(project => <li key={project.id}><ProjectCard project={project} /></li>)}</ul>
+      </>}
+  </>;
+}
+
+function ProjectCard({ project }: { project: Project }) {
+  return <Link href={`/projects/${encodeURIComponent(project.id)}`} className="group flex h-full flex-col rounded-2xl border border-border bg-surface p-4 transition-colors hover:border-[#b9b0ea] sm:p-5">
+    <div className="flex items-start gap-3">
+      <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[#eeebff] text-[#5142bf]"><FolderGit2 size={20} aria-hidden="true" /></span>
+      <div className="min-w-0 flex-1">
+        <h2 className="truncate font-semibold tracking-tight group-hover:text-accent">{project.name}</h2>
+        <p className="mt-0.5 truncate text-xs text-faint">{project.full_name}</p>
+      </div>
+      {project.visibility === "private" && <LockKeyhole size={15} aria-label="Private repository" role="img" className="mt-0.5 shrink-0 text-faint" />}
+      <ArrowUpRight size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-faint group-hover:text-accent" />
+    </div>
+    {project.description && <p className="mt-3 line-clamp-2 text-sm leading-relaxed text-muted [overflow-wrap:anywhere]">{project.description}</p>}
+    <div className="mb-3 mt-auto flex flex-wrap items-center gap-2 pt-4"><ProjectStatus value={project.activity_class} />{project.vercel_connected && <DeploymentStatus value={project.production_state} />}</div>
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-border pt-3 text-xs text-faint">
+      {project.language && <span className="font-medium text-muted">{project.language}</span>}
+      {project.default_branch && <span className="inline-flex min-w-0 items-center gap-1.5"><GitBranch size={13} aria-hidden="true" /><span className="truncate">{project.default_branch}</span></span>}
+      {project.last_activity_at && <span className="ml-auto">{timeAgo(project.last_activity_at)}</span>}
+    </div>
+  </Link>;
 }
