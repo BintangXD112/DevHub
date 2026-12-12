@@ -2,7 +2,7 @@
 
 ## Vercel projects
 
-Use two projects from this repository. Set the API project's root to the repository root and select the Other framework preset. The first-party Vercel Rust runtime builds `api/index.rs` from `Cargo.toml`. The API project's `vercel.json` rewrites requests to the function and schedules the hourly cron. Use a plan that supports hourly cron.
+Use two projects from this repository. Set the API project's root to the repository root and select the Other framework preset. The first-party Vercel Rust runtime builds `api/index.rs` from `Cargo.toml`. The API project's `vercel.json` rewrites requests to the function and schedules daily synchronization at 00:00 UTC. The daily schedule works on Hobby. [Vercel Cron limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing)
 
 Set the web project's root to `frontend` and select Next.js. Set `DEVHUB_API_ORIGIN` to the canonical HTTPS origin of the API project. Its browser-facing API route uses the Next.js rewrite. Set the API's `APP_URL` and `CORS_ALLOWED_ORIGINS` to the web project's canonical URL. Register that URL plus `/api/v1/auth/github/callback` in the production GitHub OAuth app. Set a separate OAuth app and database for staging if testing authentication on a preview hostname.
 
