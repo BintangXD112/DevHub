@@ -1,59 +1,65 @@
-# DevHub
+# DevHub Frontend
 
-A personal developer dashboard for tracking projects, deployments, activity, snippets, and development notes in one place.
+DevHub is a developer workspace for repository activity, deployments, code snippets, and project notes. This repository contains the Next.js frontend; the Rust service is developed separately.
 
-## Overview
+## Local development
 
-DevHub brings your development workflow into a single dashboard. It connects GitHub repositories with Vercel deployments, highlights projects you actively work on or have neglected, and provides a searchable home for reusable code snippets and project notes.
+Requirements: Node.js 20.9 or newer and pnpm.
 
-## Planned Features
+```sh
+pnpm install
+cp .env.example .env.local
+# Set NEXT_PUBLIC_DEVHUB_API_URL to the Rust API origin
+pnpm dev
+```
 
-- GitHub authentication and repository synchronization
-- Project activity scoring and active/idle/dormant classification
-- Unified GitHub activity timeline
-- Vercel project and deployment monitoring
-- Automatic GitHub repository ↔ Vercel project matching
-- Failed deployment and project attention indicators
-- Developer snippet manager with syntax highlighting
-- Tags, favorites, pinned snippets, and snippet version history
-- Project-specific developer notes and logs
-- Global Ctrl/Cmd + K search
-- Dark, responsive developer-focused dashboard
-- Incremental background synchronization
-- Production-ready deployment on Vercel
+The app does not seed or silently substitute mock data. Without a configured API it renders an explicit connection state. Screens support loading, empty, and retryable error states.
 
-## Planned Stack
+## Environment
 
-- Next.js
-- TypeScript
-- Tailwind CSS
-- shadcn/ui
-- PostgreSQL
-- Drizzle ORM
-- Auth.js
-- GitHub API
-- Vercel API
-- Zod
-- Shiki
-- Vercel
+| Variable | Required | Description |
+| --- | --- | --- |
+| `NEXT_PUBLIC_DEVHUB_API_URL` | For data and OAuth | Rust API origin, e.g. `https://api.example.com`; do not include a trailing slash. |
 
-## Status
+The API must allow credentialed requests from the frontend origin and set secure, HTTP-only session cookies. The API URL is public configuration only; never place provider credentials or tokens in any `NEXT_PUBLIC_*` variable.
 
-🚧 **In development**
+## Frontend architecture
 
-The repository is currently being initialized. The first production implementation will be built with a Vercel-native architecture and PostgreSQL-backed synchronization.
+- `src/app/`: App Router pages, all within the responsive workspace shell.
+- `src/components/`: navigation, accessible UI primitives, command palette, and Shiki code rendering.
+- `src/lib/api/types.ts`: shared frontend contract types.
+- `src/lib/api/client.ts`: the only HTTP boundary; typed endpoint methods, consistent errors, URL encoding, and credentials.
 
-## Goal
+Pages use client components where the data is interactive. The API client is the production data path. Development fixtures are not included.
 
-Open one dashboard and immediately answer:
+## Rust API contract expected by the frontend
 
-- What projects have I been working on lately?
-- Which projects have I abandoned?
-- What changed recently?
-- Is production healthy?
-- Which deployments failed?
-- Where is that code snippet I always reuse?
+All endpoints are under `/v1`. JSON responses use snake_case fields matching `src/lib/api/types.ts`. Collections use `{ "items": [], "next_cursor": null, "total": 0 }`; request parameters may include `limit`, `cursor`, `q`, `sort`, `type`, `language`, `activity`, `deployment_state`, `favorite`, and `pinned`. Errors should return a JSON object with `code` and `message` and a suitable HTTP status.
 
----
+Expected endpoints:
 
-Built as a personal developer command center.
+- `GET /me`, `GET /dashboard`
+- `GET /projects`, `GET /projects/{id}`, `GET /projects/{id}/activity`, `/commits`, `/deployments`, `/notes`; `POST /projects/{id}/notes`
+- `GET /activity`
+- `GET|POST /snippets`, `GET|PATCH|DELETE /snippets/{id}`, `GET /snippets/{id}/versions`
+- `GET /integrations`, `GET /search?q=...`
+- `GET /auth`, `GET /auth/github`, `GET /auth/vercel` (OAuth start URLs; callbacks and token handling remain server-side)
+
+The UI expects the API to expose the session user through `/me`, and integration connection and synchronization states through `/integrations`. Project issue counts can be returned on the project model; a detailed issues list is not yet assumed. Snippet version history is displayed as read-only snapshots; the API contract does not currently define restoring a prior version.
+
+## Quality checks
+
+```sh
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+## Vercel deployment
+
+Import this repository/branch into Vercel, configure `NEXT_PUBLIC_DEVHUB_API_URL` for the production Rust API, and deploy. The API must configure CORS and secure cookie settings for the deployed frontend hostname. No local files or local services are required at runtime.
+
+## Design decisions
+
+The interface uses a compact dark workspace shell, restrained color for status, and rows for dense operational data. Integrations are explicit, summary values come only from the API, and missing backend data is not replaced with demo statistics. Shiki renders escaped highlighted code; snippet code is never executed.
